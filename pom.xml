@@ -16,6 +16,8 @@
         <module>rpc-core</module>
         <module>rpc-grpc</module>
         <module>rpc-app</module>
+        <module>rpc-feign</module>
+        <module>rpc-rmi</module>
     </modules>
 
     <properties>

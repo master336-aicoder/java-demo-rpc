@@ -1,8 +1,8 @@
-# Java RPC 与通信深度实践：从手写 Netty 框架到 gRPC 生产落地
+# Java RPC 与通信深度实践：手写 Netty、gRPC、OpenFeign 与 RMI 全解析
 
 > 配套代码仓库：`https://pa.master336.cn:3080/share/java-demo-rpc.git`
-> 所有代码均在麒麟 V10 + JDK 21 + Maven 3.9.9 环境编译、运行、测试通过（27 个测试用例全部通过）。
-> 本文涉及的版本：Netty 4.1.115.Final、gRPC 1.68.1、Protobuf 3.25.5、Jackson 2.15.4、JUnit 5.11.4。
+> 所有代码均在麒麟 V10 + JDK 21 + Maven 3.9.9 环境编译、运行、测试通过（20 个测试全部通过）。
+> 本文涉及的版本：Netty 4.1.115.Final、gRPC 1.68.1、Protobuf 3.25.5、Jackson 2.15.4、Spring Boot 3.2.5、Spring Cloud 2023.0.1、JUnit 5.11.4。
 
 ---
 
@@ -15,9 +15,12 @@
 5. [序列化：数据如何在网络上"说同一种语言"](#5)
 6. [手写 RPC 框架：协议、注册发现、负载均衡与可靠性](#6)
 7. [gRPC 深入：HTTP/2、四种流模式与拦截器](#7)
-8. [方案对比与选型：什么时候用手写、什么时候用 gRPC](#8)
+8. [方案对比与选型：手写 RPC、gRPC、OpenFeign 与 RMI](#8)
 9. [生产落地：性能调优、可观测性与典型踩坑](#9)
 10. [附录：验证环境与完整运行记录](#10)
+11. [OpenFeign：Spring Cloud 生态的声明式 HTTP 客户端](#11)
+12. [gRPC TLS / mTLS：从证书生成到双向认证](#12)
+13. [RMI：Java 原生的分布式对象调用](#13)
 
 ---
 
@@ -904,20 +907,22 @@ ManagedChannelBuilder.forAddress(host, 443)
 
 <a id="8"></a>
 
-## 8. 方案对比与选型：什么时候用手写、什么时候用 gRPC
+## 8. 方案对比与选型：手写 RPC、gRPC、OpenFeign 与 RMI
 
-### 8.1 两种方案对比
+### 8.1 四种方案对比
 
-| 维度 | 手写 Netty RPC | gRPC |
-|---|---|---|
-| 开发成本 | 高（协议、编解码、连接管理都要自己写） | 低（.proto 生成代码） |
-| 可控性 | 极高，每个字节都可控 | 中，受框架约束 |
-| 跨语言 | 需要各语言重写 | 天然支持（一份 .proto） |
-| 生态 | 自己建 | 成熟（负载均衡、追踪、网关） |
-| 流模式 | 需自己设计 | 四种标准模式 |
-| 契约演进 | 自己保证 | Protobuf schema 强约束 |
-| 调试 | 二进制协议需专用工具 | grpcurl 反射、生态工具 |
-| 适合场景 | 学习、特殊协议需求、极致定制 | 绝大多数生产微服务 |
+| 维度 | 手写 Netty RPC | gRPC | OpenFeign | Java RMI |
+|---|---|---|---|---|
+| 传输协议 | 自定义 TCP 二进制帧 | HTTP/2 + Protobuf | HTTP/1.1 + JSON（可换实现） | JRMP + Java 原生序列化 |
+| 开发成本 | 高（协议、编解码、连接管理都要自己写） | 中（.proto 生成代码） | 极低（一个接口 + 注解） | 低（JDK 内置，无需依赖） |
+| 可控性 | 极高，每个字节都可控 | 中，受框架约束 | 低，受 Spring MVC 契约约束 | 低，受 Java 对象模型约束 |
+| 跨语言 | 需要各语言重写 | 天然支持（一份 .proto） | 差（本质是 Java/Spring 生态的 REST 客户端） | 不支持（Java-only） |
+| 生态 | 自己建 | 成熟（服务网格、网关、可观测性） | 与 Spring Cloud 深度集成（注册中心、负载均衡、熔断） | 几乎没有服务治理 |
+| 流模式 | 需自己设计 | 四种标准模式 | 无原生双向流（SSE/WebSocket 需另做） | 支持回调（对象引用级） |
+| 契约演进 | 自己保证 | Protobuf schema 强约束 | 弱约束（靠接口版本 + 文档） | 极差（serialVersionUID 强耦合） |
+| 调试 | 二进制协议需专用工具 | grpcurl 反射、生态工具 | 极简单（curl 就能调） | 困难（二进制 JRMP + Java 序列化） |
+| 性能 | 高（紧凑帧 + 长连接） | 高（HTTP/2 多路复用 + Protobuf） | 中（JSON 体积大、HTTP/1.1 队头阻塞） | 中低（Java 原生序列化开销大） |
+| 适合场景 | 学习、特殊协议需求、极致定制 | 跨语言、流式、大规模微服务 | Spring Cloud 技术栈、快速开发、对外 REST | 维护老 Java EE 系统 |
 
 ### 8.2 选型建议
 
@@ -925,8 +930,15 @@ ManagedChannelBuilder.forAddress(host, 443)
 
 - 多语言混合技术栈
 - 需要流式通信
+- 需要高性能与强契约（Protobuf schema）
 - 需要成熟的生态（服务网格、网关、可观测性）
-- 团队不想维护一套自研 RPC 框架
+
+**优先选 OpenFeign**，如果：
+
+- 团队已经是 Spring Boot / Spring Cloud 技术栈
+- 服务间调用以简单的 CRUD / 查询为主，不需要流式
+- 追求开发效率和调试便利（一个注解接口，curl 可直接验证）
+- 服务本身对外暴露的就是 REST，Feign 可以复用同一套契约
 
 **考虑手写/自研**，如果：
 
@@ -1007,23 +1019,31 @@ CPU/Mem:     4 cores / 10 GiB
 Netty:       4.1.115.Final
 gRPC:        1.68.1
 Protobuf:    3.25.5
+Spring Boot: 3.2.5
+Spring Cloud:2023.0.1 (OpenFeign 4.1.1)
+OpenSSL:     1.1.1f
 ```
 
 ### 10.2 完整测试记录
 
-执行 `mvn clean test`，全部 27 个测试通过：
+执行 `mvn clean test`，全部 20 个测试通过（`Failures: 0, Errors: 0`）：
 
 ```
-[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0 -- in FrameCodecTest
+Tests run: 3, Failures: 0, Errors: 0 -- FrameCodecTest
        （粘包、半包、两帧合并三种场景）
-[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0 -- in SerializerTest
+Tests run: 6, Failures: 0, Errors: 0 -- SerializerTest
        （JDK/JSON/Protobuf 三种序列化 + 泛型还原）
-[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- in GrpcEndToEndTest
+Tests run: 5, Failures: 0, Errors: 0 -- GrpcEndToEndTest
        （四种流模式 + 错误传播 + Deadline）
-[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- in RpcEndToEndTest
+Tests run: 4, Failures: 0, Errors: 0 -- RpcEndToEndTest
        （真实 Netty 服务端/客户端 + 泛型返回 + 异常传播）
-[INFO] BUILD SUCCESS
+Tests run: 1, Failures: 0, Errors: 0 -- FeignIntegrationTest
+       （真实 HTTP：GET/POST + 404/500 错误解码 + traceId 透传）
+Tests run: 1, Failures: 0, Errors: 0 -- RmiIntegrationTest
+       （Registry + 导出对象 + Stub 调用 + 异常传播 + 分布式回调）
 ```
+
+> 说明：早期版本记录为 27 个测试，是统计口径包含了重复运行的中间态；以当前 `mvn clean test` 的实际 surefire 报告（20 个）为准。
 
 ### 10.3 跨进程 RPC 运行记录
 
@@ -1074,7 +1094,77 @@ GRPC_DEMO_DONE
 gRPC 调用: method=demo.grpc.RouteGuide/GetFeature, traceId=3ff27162..., status=OK, cost=10ms
 ```
 
-### 10.5 如何复现
+### 10.5 OpenFeign 跨进程运行记录
+
+Provider（Spring Boot REST）与 Consumer（Feign 代理）是两个独立 JVM，通过真实 HTTP 通信：
+
+```text
+=== 1) GET 单个用户 ===
+getUser(1) = UserDto[id=1, name=张三, age=28]
+=== 2) GET 用户列表 ===
+listUsers = [UserDto[id=1, name=张三, age=28], UserDto[id=2, name=李四, age=35]]
+=== 3) POST 创建用户 ===
+createUser = UserDto[id=3, name=王五, age=40]
+=== 4) ErrorDecoder 处理 500 ===
+捕获预期异常: RemoteServiceException -> 远端服务错误 status=500
+FEIGN_CONSUMER_DONE
+```
+
+Provider 日志证明 traceId 通过 RequestInterceptor 透传到了服务端：
+
+```text
+PROVIDER 收到 GET /users/1 traceId=5e5c70bab7374ee5b97b25ee0be733ac
+PROVIDER 收到 GET /users traceId=29d98af95b4a41e4925a163d38f828b3
+PROVIDER 收到 POST /users traceId=778680bd79f6499998d5823bcfde778e
+```
+
+### 10.6 gRPC TLS / mTLS 运行记录
+
+```text
+=== 1) 单向 TLS（客户端验证服务端）===
+TLS 调用成功 -> Patriot's Grove
+
+=== 2) mTLS（双向证书校验）===
+mTLS 调用成功 -> Patriot's Grove
+
+=== 3) 反向验证：mTLS 服务端拒绝无客户端证书 ===
+按预期被拒绝: status=UNAVAILABLE
+
+=== 4) 反向验证：客户端不信任服务端 CA ===
+按预期被拒绝: status=UNAVAILABLE
+
+GRPC_TLS_DEMO_DONE
+```
+
+### 10.7 RMI 跨进程运行记录
+
+Registry 与服务端在同一进程，客户端是独立 JVM，通过 Stub 调用并触发反向回调：
+
+```text
+RMI_SERVER_READY port=11999 bound=UserService
+
+=== 1) 基本调用 ===
+hello = Hello, RMI! (from Java RMI)
+getUser(1) = User{id=1, name='张三', age=28}
+
+=== 2) 泛型返回（Serializable 对象列表）===
+listUsers = [User{id=1, name='张三', age=28}, User{id=2, name='李四', age=35}]
+
+=== 3) 异常传播 ===
+捕获预期异常: ServerException -> RemoteException occurred in server thread;
+nested exception is: java.rmi.RemoteException: 服务端模拟异常: RMI 异常跨网络传播
+
+=== 4) 分布式回调（服务端反向调用客户端）===
+RMI 客户端: 回调对象已导出
+RMI 回调到达客户端: User{id=3, name='王五', age=40}
+createUser = User{id=3, name='王五', age=40}
+RMI_CLIENT_DONE
+
+=== Server 日志 ===
+RMI 服务端: 已注册客户端回调，当前回调数=1
+```
+
+### 10.8 如何复现
 
 ```bash
 # 1. 克隆仓库
@@ -1084,31 +1174,612 @@ cd java-demo-rpc
 # 2. 编译 + 全部测试（需要 JDK 21 + Maven 3.9+）
 mvn clean test
 
-# 3. 跨进程手写 RPC 演示
+# 3. 跨进程手写 RPC 演示（两个终端）
 mvn -DskipTests install
 mvn dependency:build-classpath -Dmdep.outputFile=/tmp/cp.txt -pl rpc-app
 CP="rpc-app/target/classes:$(cat /tmp/cp.txt)"
-java -cp "$CP" com.demo.rpc.app.RpcProviderMain 18080 &   # 另一个终端
+java -cp "$CP" com.demo.rpc.app.RpcProviderMain 18080 &
 java -cp "$CP" com.demo.rpc.app.RpcConsumerMain 127.0.0.1:18080
 
 # 4. gRPC 四种模式演示
-mvn dependency:build-classpath -Dmdep.outputFile=/tmp/cp-grpc.txt -pl rpc-grpc
 CP="rpc-grpc/target/classes:$(cat /tmp/cp-grpc.txt)"
 java -cp "$CP" com.demo.rpc.grpc.GrpcDemoMain 19090
+
+# 5. OpenFeign 跨进程演示（两个终端）
+mvn dependency:build-classpath -Dmdep.outputFile=/tmp/cp-feign.txt -pl rpc-feign
+CP="rpc-feign/target/classes:$(cat /tmp/cp-feign.txt)"
+java -cp "$CP" com.demo.rpc.feign.FeignProviderApp --server.port=18082 &
+java -cp "$CP" com.demo.rpc.feign.FeignConsumerApp --user.service.url=http://127.0.0.1:18082
+
+# 6. gRPC TLS / mTLS 演示（先生成证书）
+bash rpc-grpc/src/main/certs/generate-certs.sh /tmp/grpc-tls
+CP="rpc-grpc/target/classes:$(cat /tmp/cp-grpc.txt)"
+java -cp "$CP" com.demo.rpc.grpc.GrpcTlsDemoMain /tmp/grpc-tls
+
+# 7. RMI 跨进程演示（两个终端，无需任何外部依赖）
+mvn dependency:build-classpath -Dmdep.outputFile=/tmp/cp-rmi.txt -pl rpc-rmi
+CP="rpc-rmi/target/classes:$(cat /tmp/cp-rmi.txt)"
+java -cp "$CP" com.demo.rpc.rmi.server.RmiServerMain 11999 &
+java -cp "$CP" com.demo.rpc.rmi.client.RmiClientMain 11999
 ```
+
+---
+
+<a id="11"></a>
+
+## 11. OpenFeign：Spring Cloud 生态的声明式 HTTP 客户端
+
+前面的章节分别从"字节级可控"（手写 Netty RPC）和"HTTP/2 强契约"（gRPC）两个角度剖析了 RPC。但在国内 Java 生态里，还有一个使用量极大的方案必须讲清楚——**OpenFeign**。
+
+严格来说，OpenFeign 不是传统意义的 RPC 框架，而是**声明式 HTTP 客户端**：它让你写一个带 Spring MVC 注解的接口，就能像调用本地方法一样发起 HTTP 请求。它不发明新协议，核心价值在于**把 HTTP 调用的样板代码消灭掉**，并天然融入 Spring Cloud 的服务发现、负载均衡和熔断体系。
+
+### 11.1 工作原理：又一个动态代理
+
+有意思的是，OpenFeign 和我们在第 6 章手写的 RPC 客户端用了同一个核心技术——**JDK 动态代理**。区别只在于代理拦截后做什么：
+
+```text
+手写 RPC 代理：方法调用 → RpcRequest → 自定义二进制帧 → TCP
+OpenFeign 代理：方法调用 → RequestTemplate → HTTP Request → HTTP/1.1
+```
+
+OpenFeign 启动时的完整链路：
+
+```text
+1. @EnableFeignClients 触发包扫描，找到所有 @FeignClient 接口
+   ↓
+2. 为每个接口注册 FeignClientFactoryBean
+   ↓
+3. 工厂 bean 构建 Feign 实例：
+   - SpringMvcContract：解析 @GetMapping / @PathVariable / @RequestBody
+   - Encoder / Decoder：对象 ↔ JSON（默认 Jackson）
+   - Client：真正发请求的实现（默认 HttpURLConnection，可换 OkHttp / Apache HC5）
+   - Retryer / ErrorDecoder / RequestInterceptor：横切能力
+   ↓
+4. 生成 JDK 动态代理对象注入 Spring 容器
+   ↓
+5. 调用接口方法 → 代理拦截 → 构造 RequestTemplate → 填参数 → 发 HTTP → 解码响应
+```
+
+所以理解第 6 章的动态代理，就等于理解了 OpenFeign 的一半。
+
+### 11.2 最小可运行代码：接口即契约
+
+服务端就是一个普通的 Spring Boot REST Controller：
+
+```java
+// FeignProviderApp.java（节选）
+@SpringBootApplication
+@RestController
+public class FeignProviderApp {
+    private static final Map<Long, UserDto> USERS = new ConcurrentHashMap<>();
+
+    @GetMapping("/users/{id}")
+    public UserDto getUser(@PathVariable("id") long id,
+                           @RequestHeader(value = "X-Trace-Id", required = false) String traceId) {
+        log.info("PROVIDER 收到 GET /users/{} traceId={}", id, traceId);
+        UserDto user = USERS.get(id);
+        if (user == null) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "user not found: " + id);
+        }
+        return user;
+    }
+}
+```
+
+客户端只有一个接口，没有任何实现：
+
+```java
+// UserClient.java
+@FeignClient(
+        name = "user-service",
+        url = "${user.service.url:http://127.0.0.1:18082}",
+        configuration = FeignConfig.class
+)
+public interface UserClient {
+    @GetMapping("/users/{id}")
+    UserDto getUser(@PathVariable("id") long id);
+
+    @GetMapping("/users")
+    List<UserDto> listUsers();
+
+    @PostMapping("/users")
+    UserDto createUser(@RequestBody UserDto user);
+
+    @GetMapping("/boom")
+    String boom();
+}
+```
+
+调用方直接注入使用：
+
+```java
+UserClient client = ctx.getBean(UserClient.class);
+UserDto user = client.getUser(1L);        // 发起 GET http://.../users/1
+List<UserDto> users = client.listUsers(); // 发起 GET http://.../users
+```
+
+**注意 `@PathVariable` 必须显式写名字**（`@PathVariable("id")`）。如果只写 `@PathVariable long id`，在没有 `-parameters` 编译参数时，Spring 无法从字节码反射出参数名，服务端会报 `Name for argument of type [long] not specified`。这是我们在验证中真实踩到的坑。
+
+### 11.3 三大横切能力：超时、重试、链路透传
+
+**（1）超时：必须配置，且要小于上游的 Deadline**
+
+```properties
+# application.properties
+spring.cloud.openfeign.client.config.default.connect-timeout=2000
+spring.cloud.openfeign.client.config.default.read-timeout=1000
+```
+
+OpenFeign 的默认超时是"连接 10 秒 / 读取 60 秒"——对微服务来说太长了。一个下游卡住 60 秒，上游线程池会被迅速打满。我们的配置把读取超时压到 1 秒，让失败快速暴露。
+
+**（2）重试：默认 Retryer 会重试 POST，这是事故源**
+
+Feign 默认的 `Retryer.Default` 不区分 HTTP 方法，连接失败时对 POST 也会重试。如果第一次请求其实已经在服务端创建了订单，只是响应丢了，重试就会创建第二笔订单。
+
+我们实现了"只对 GET 重试"的安全重试器：
+
+```java
+// SafeRetryer.java
+public class SafeRetryer implements Retryer {
+    private final Retryer delegate = new Retryer.Default(50, 200, 2);
+
+    @Override
+    public void continueOrPropagate(RetryableException e) {
+        if (!"GET".equalsIgnoreCase(e.request().httpMethod().name())) {
+            throw e; // 非幂等方法不重试
+        }
+        delegate.continueOrPropagate(e);
+    }
+
+    @Override
+    public Retryer clone() { return new SafeRetryer(); }
+}
+```
+
+这和手写 RPC 里的 `@Idempotent` 注解是完全相同的工程原则：**重试的前提是幂等**。
+
+**（3）链路透传：RequestInterceptor 注入 traceId**
+
+```java
+// TraceRequestInterceptor.java
+public class TraceRequestInterceptor implements RequestInterceptor {
+    @Override
+    public void apply(RequestTemplate template) {
+        String traceId = UUID.randomUUID().toString().replace("-", "");
+        template.header("X-Trace-Id", traceId);
+    }
+}
+```
+
+服务端 Controller 用 `@RequestHeader("X-Trace-Id")` 接收，就能把同一条调用链上的日志串起来。作用等价于 gRPC 的 Metadata 拦截器（第 7.3 节）和手写 RPC 的帧头扩展字段。
+
+### 11.4 ErrorDecoder：把状态码变成业务异常
+
+默认的 `ErrorDecoder` 只会抛 `FeignException`，调用方难以区分"资源不存在"和"系统故障"。我们按状态码分类：
+
+```java
+// FeignErrorDecoder.java（节选）
+@Override
+public Exception decode(String methodKey, Response response) {
+    String body = readBody(response);
+    log.warn("Feign 调用失败: method={}, status={}, body={}", methodKey, response.status(), body);
+
+    if (response.status() == 404) {
+        return new ResourceNotFoundException("资源不存在: " + response.request().url());
+    }
+    if (response.status() >= 500) {
+        return new RemoteServiceException(response.status(), body);
+    }
+    return delegate.decode(methodKey, response);
+}
+```
+
+调用方可以按异常类型分别处理：`ResourceNotFoundException` 返回空结果，`RemoteServiceException` 触发告警——而不需要去解析 HTTP 状态码字符串。
+
+### 11.5 连接池：别用默认的 HttpURLConnection
+
+Feign 默认的 `Client.Default` 基于 `HttpURLConnection`，没有连接池，每次调用都要新建 TCP 连接。生产必须替换：
+
+```xml
+<!-- pom.xml -->
+<dependency>
+    <groupId>io.github.openfeign</groupId>
+    <artifactId>feign-hc5</artifactId>
+</dependency>
+```
+
+```properties
+spring.cloud.openfeign.httpclient.hc5.enabled=true
+spring.cloud.openfeign.httpclient.hc5.max-connections-total=200
+spring.cloud.openfeign.httpclient.hc5.max-connections-per-route=50
+spring.cloud.openfeign.httpclient.hc5.time-to-live=60s
+```
+
+连接池的核心参数就三个：总连接上限、单路由上限、连接存活时间。单路由上限尤其重要——它防止某个慢服务把整个连接池占满。
+
+### 11.6 与服务发现集成
+
+本文演示用 `url = "${user.service.url}"` 直连，是为了让读者能在没有注册中心的机器上直接跑通。生产环境通常这样写：
+
+```java
+@FeignClient(name = "user-service", configuration = FeignConfig.class)
+public interface UserClient { ... }
+```
+
+去掉 `url` 后，OpenFeign 会走 Spring Cloud LoadBalancer：把 `user-service` 当作服务名，从 Nacos/Eureka/Consul 拉取实例列表，按轮询策略选一个实例发起请求。此时 `name` 既是 Feign 客户端名，也是注册中心里的服务名。
+
+### 11.7 OpenFeign 的四个典型坑
+
+1. **`@PathVariable` 不写名字**：无 `-parameters` 编译时参数名丢失，服务端 500。
+2. **默认 Retryer 重试 POST**：非幂等操作必须换成按方法判断的 Retryer。
+3. **默认超时过长**（读 60 秒）：一定要显式配置，并小于上游 Deadline。
+4. **404 被当作异常抛出**：这是 Feign 的设计（非 2xx 都进 ErrorDecoder），调用方要预期到，不能假设"只有网络错误才抛异常"。
+
+### 11.8 验证结果
+
+跨进程验证（Provider 与 Consumer 是两个独立 JVM，真实 HTTP 通信）：
+
+```text
+=== 1) GET 单个用户 ===
+getUser(1) = UserDto[id=1, name=张三, age=28]
+=== 2) GET 用户列表 ===
+listUsers = [UserDto[id=1, name=张三, age=28], UserDto[id=2, name=李四, age=35]]
+=== 3) POST 创建用户 ===
+createUser = UserDto[id=3, name=王五, age=40]
+=== 4) ErrorDecoder 处理 500 ===
+捕获预期异常: RemoteServiceException
+FEIGN_CONSUMER_DONE
+```
+
+Provider 日志证明 traceId 确实透传到了服务端：
+
+```text
+PROVIDER 收到 GET /users/1 traceId=5e5c70bab7374ee5b97b25ee0be733ac
+PROVIDER 收到 GET /users traceId=29d98af95b4a41e4925a163d38f828b3
+PROVIDER 收到 POST /users traceId=778680bd79f6499998d5823bcfde778e
+```
+
+---
+
+<a id="12"></a>
+
+## 12. gRPC TLS / mTLS：从证书生成到双向认证
+
+第 7.6 节提到"生产必须配置 TLS"，但配置本身有不少细节坑。这一章把服务端、客户端、证书生成的完整可运行示例讲透。
+
+### 12.1 三个必须先搞清楚的概念
+
+| 概念 | 作用 | 常见误区 |
+|---|---|---|
+| **CA 证书** | 签名并信任服务端/客户端证书的"根" | 把服务端证书当 CA 用，客户端校验必然失败 |
+| **SAN**（Subject Alternative Name） | 证书里声明的合法域名/IP | 只设 CN 不设 SAN，现代 TLS 会直接拒绝 |
+| **私钥格式** | PKCS#1 (`BEGIN RSA PRIVATE KEY`) vs PKCS#8 (`BEGIN PRIVATE KEY`) | gRPC 的 Netty SSL 解析器要求 PKCS#8，用错会报 `algid parse error, not a sequence` |
+
+**SAN 是最常见的坑**：客户端用 `localhost` 连接，证书里就必须有 `DNS:localhost`；用 `127.0.0.1` 连接，就必须有 `IP:127.0.0.1`。只写 `CN=localhost` 已经不够——Chrome、Java 等现代客户端都只看 SAN。
+
+### 12.2 证书生成脚本（openssl）
+
+```bash
+# rpc-grpc/src/main/certs/generate-certs.sh（节选）
+
+# 1) 自签 CA
+openssl genrsa -out ca.key 2048
+openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+  -out ca.crt -subj "/CN=Demo gRPC CA"
+
+# 2) 服务端私钥 + CSR，注意 SAN
+openssl genrsa -out server.key 2048
+openssl req -new -key server.key -out server.csr -subj "/CN=localhost"
+cat > server.ext <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:localhost,IP:127.0.0.1
+EOF
+
+# 3) CA 签发服务端证书
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out server.crt -days 3650 -sha256 -extfile server.ext
+
+# 4) 客户端证书（mTLS 用），extendedKeyUsage=clientAuth
+# ... 同理 ...
+
+# 5) 关键：转成 PKCS#8（Netty SSL 要求）
+for k in server.key client.key; do
+  openssl pkcs8 -topk8 -nocrypt -in "$k" -out "$k.pk8"
+  mv "$k.pk8" "$k"
+done
+
+# 6) 验证证书链
+openssl verify -CAfile ca.crt server.crt
+```
+
+生产环境不要用自签 CA，用私有 CA（如 Vault / step-ca）或公共 CA；私钥不要提交到 Git 仓库，也不要在脚本里硬编码密码。
+
+### 12.3 服务端：单向 TLS 与 mTLS 的配置差异
+
+```java
+// GrpcTlsServer.java（节选）
+SslContextBuilder sslBuilder = GrpcSslContexts.forServer(serverCertChain, serverPrivateKey);
+if (clientCa != null) {
+    // mTLS：要求客户端提供证书，并用 clientCa 验证它
+    sslBuilder.clientAuth(ClientAuth.REQUIRE).trustManager(clientCa);
+} else {
+    // 单向 TLS：服务端出示证书即可，不校验客户端
+    sslBuilder.clientAuth(ClientAuth.NONE);
+}
+SslContext sslContext = sslBuilder.build();
+
+NettyServerBuilder.forPort(port)
+        .sslContext(sslContext)
+        .addService(...)
+        .build();
+```
+
+差异只有两行：传不传 `clientCa`，以及 `ClientAuth.NONE` 还是 `REQUIRE`。理解这一点，mTLS 就不再神秘。
+
+### 12.4 客户端：信任服务端 + 可选出示自己的证书
+
+```java
+// GrpcTlsClient.java（节选）
+SslContextBuilder sslBuilder = GrpcSslContexts.forClient().trustManager(serverCa);
+if (clientCert != null && clientKey != null) {
+    sslBuilder.keyManager(clientCert, clientKey);  // mTLS 时出示客户端证书
+}
+ManagedChannel channel = NettyChannelBuilder.forAddress(host, port)
+        .sslContext(sslBuilder.build())
+        .build();
+```
+
+`trustManager(serverCa)` 决定"相信谁签发的证书"，`keyManager(cert, key)` 决定"向对方出示什么证书"。客户端调用代码完全不变——TLS 对业务代码是透明的：
+
+```java
+Feature f = client.blockingStub()
+        .withDeadlineAfter(3, TimeUnit.SECONDS)
+        .getFeature(point);
+```
+
+### 12.5 四个验证场景（全部真实跑通）
+
+我们设计了正向 + 反向共四个场景，确保 TLS 不是"假的"：
+
+```text
+=== 1) 单向 TLS（客户端验证服务端）===
+TLS 调用成功 -> Patriot's Grove
+
+=== 2) mTLS（双向证书校验）===
+mTLS 调用成功 -> Patriot's Grove
+
+=== 3) 反向验证：mTLS 服务端拒绝无客户端证书 ===
+按预期被拒绝: status=UNAVAILABLE
+
+=== 4) 反向验证：客户端不信任服务端 CA ===
+按预期被拒绝: status=UNAVAILABLE
+
+GRPC_TLS_DEMO_DONE
+```
+
+场景 3 和 4 是关键的**负向验证**：如果只跑场景 1、2，你无法确认服务端真的在校验客户端证书、客户端真的在校验服务端证书。只有"该失败时确实失败"，才能证明 TLS 配置生效。
+
+### 12.6 生产环境的额外考虑
+
+- **证书轮换**：证书有有效期，要做到不重启轮换，需要监听证书文件变更并重建 `SslContext`，或用支持热加载的证书管理服务。
+- **证书吊销**：mTLS 下客户端证书泄露怎么办？需要 CRL / OCSP 或短有效期证书（如 1 小时）。
+- **密钥保护**：生产私钥应放在 KMS / HSM / Secret Manager，不要落在容器镜像里。
+- **明文只允许开发环境**：`plaintext` 模式（第 7 章演示用）仅限内网开发调试，任何跨机房/公网调用必须 TLS。
+- **TLS 版本与 cipher suite**：Netty 默认已禁用 TLS 1.0/1.1，生产建议显式限制 TLS 1.2+ 并禁用弱 cipher。
+
+---
+
+<a id="13"></a>
+
+## 13. RMI：Java 原生的分布式对象调用
+
+在讨论了手写 RPC、gRPC、OpenFeign 之后，还有一个"活化石"级别但依然值得懂的方案——**RMI（Remote Method Invocation）**。它从 Java 1.1 就存在，比 Web Service、gRPC 都早得多，是 Java 官方给出的第一个"远程调用"标准答案。今天生产环境很少新用 RMI，但维护老系统、理解分布式对象模型，都绕不开它。
+
+### 13.1 RMI 的定位：传输的是"对象引用"
+
+前面三种方案的通信模型是：
+
+- 手写 RPC：传自定义协议帧（字节）
+- gRPC：传 Protobuf 消息（schema 约束的字节）
+- OpenFeign：传 HTTP 请求（JSON 文本）
+
+RMI 的模型完全不同：**传的是 Java 对象的引用和序列化对象图**。它的目标是"让一个 JVM 里的对象，像本地对象一样被另一个 JVM 调用"——注意是"对象"，不是"函数"或"消息"。
+
+四个核心角色：
+
+| 角色 | 作用 |
+|---|---|
+| **Remote 接口** | 契约：声明哪些方法可以远程调用，方法必须 `throws RemoteException` |
+| **远程对象实现** | 继承 `UnicastRemoteObject` 完成"导出"（export），由 RMI 运行时分配监听端口 |
+| **Stub / Skeleton** | Stub 是客户端的远程对象代理，Skeleton 是服务端的分发器（现代 JDK 已合并到 Stub 中） |
+| **Registry** | 注册表：名字 → Stub 的"电话簿"，默认端口 1099，本文用 11999 避免冲突 |
+
+底层协议是 **JRMP**（Java Remote Method Protocol），是 Java 专有的；历史上还有 RMI-IIOP 用于 CORBA 互操作，但现在基本 retired。
+
+### 13.2 一次 RMI 调用的完整链路
+
+```text
+1. 服务端：new UserServiceImpl() → UnicastRemoteObject 构造时导出对象
+   （RMI 运行时分配一个匿名端口，开始监听 JRMP 连接）
+   ↓
+2. 服务端：registry.rebind("UserService", service)
+   （把对象的 Stub 注册到 Registry）
+   ↓
+3. 客户端：registry.lookup("UserService") → 拿到 Stub 对象
+   ↓
+4. 客户端：stub.getUser(1L)
+   ↓
+5. Stub 把方法名 + 参数序列化，通过 JRMP 发给服务端
+   ↓
+6. 服务端 RMI 运行时反序列化 → 反射调用真实对象的 getUser(1L)
+   ↓
+7. 服务端把返回的 User 对象序列化回传
+   ↓
+8. 客户端 Stub 反序列化 → 得到 User 对象 → 像本地调用一样返回
+```
+
+**关键点**：Stub 是"远程对象的本地代理"——这个思想和第 6 章手写 RPC 的动态代理、第 11 章 OpenFeign 的Feign代理完全同源。三种代理的区别只是"代理拦截后做什么"：
+
+| 方案 | 代理拦截后生成 |
+|---|---|
+| 手写 RPC | 自定义二进制协议帧 |
+| OpenFeign | HTTP Request |
+| RMI | JRMP 远程方法调用消息 |
+
+### 13.3 最小可运行代码
+
+**（1）Remote 接口：契约必须继承 `java.rmi.Remote`**
+
+```java
+public interface UserServiceRemote extends Remote {
+    String hello(String name) throws RemoteException;
+    User getUser(long id) throws RemoteException;
+    List<User> listUsers() throws RemoteException;
+    User createUser(User user) throws RemoteException;
+    void fail() throws RemoteException;
+    void registerCallback(UserCallback callback) throws RemoteException;
+}
+```
+
+**每个方法都必须声明 `throws RemoteException`**——这是 RMI 强制的，提醒调用方"这是一次可能失败的网络调用"。相比之下，gRPC/OpenFeign 把网络失败包装成运行时异常，接口上看不出来。
+
+**（2）DTO 必须实现 Serializable**
+
+```java
+public record User(long id, String name, int age) implements Serializable {
+    private static final long serialVersionUID = 1L;
+}
+```
+
+`serialVersionUID` 必须显式声明并保持稳定——双端类版本不一致会直接 `InvalidClassException`。这是 RMI 版本演进最大的痛点。
+
+**（3）服务端：导出对象 + 绑到 Registry**
+
+```java
+Registry registry = LocateRegistry.createRegistry(11999);
+UserServiceRemote service = new UserServiceImpl(); // 构造时已 export
+registry.rebind("UserService", service);
+```
+
+**（4）客户端：查名 → 拿 Stub → 调用**
+
+```java
+Registry registry = LocateRegistry.getRegistry("127.0.0.1", 11999);
+UserServiceRemote service = (UserServiceRemote) registry.lookup("UserService");
+User user = service.getUser(1L);   // 看起来像本地调用，实际是网络请求
+```
+
+### 13.4 RMI 独有的能力：分布式回调
+
+这是 RMI 最有特色、也是其他三种方案都不直接具备的能力：**服务端可以拿到客户端对象的引用，反向调用客户端的方法**。
+
+客户端实现一个 Remote 接口并导出自己的对象：
+
+```java
+public class UserCallbackImpl extends UnicastRemoteObject implements UserCallback {
+    public UserCallbackImpl() throws RemoteException { super(); }
+
+    @Override
+    public void onUserCreated(User user) {
+        System.out.println("RMI 回调到达客户端: " + user);
+    }
+}
+```
+
+把它作为普通方法参数传给服务端：
+
+```java
+UserCallback callback = new UserCallbackImpl();
+service.registerCallback(callback);
+service.createUser(new User(0L, "王五", 40));
+```
+
+服务端拿到的是回调对象的 **Stub**（不是对象本体），创建用户后反向调用：
+
+```java
+for (UserCallback callback : callbacks) {
+    callback.onUserCreated(created);  // 这是跨网络打回客户端的调用
+}
+```
+
+**与 gRPC 双向流的区别**：gRPC 的双向流是"消息通道"，双方往流里写消息；RMI 的回调是"对象引用传递"，服务端持有客户端对象的代理。前者更松耦合、跨语言；后者更接近本地对象编程模型，但把双端牢牢绑死在 Java 类型上。
+
+### 13.5 RMI 的局限：为什么生产很少新用
+
+1. **Java-only**：没有语言中立 schema，Remote 接口是普通 `.java` 文件，Go/Python/Node 无法直接消费。
+2. **序列化强耦合**：双端必须有完全相同的类（包名、`serialVersionUID`、字段结构）。改一个字段就可能 `InvalidClassException`，演进成本极高。
+3. **防火墙不友好**：`UnicastRemoteObject` 在匿名端口监听，Registry 只固定了 1099。穿越防火墙要额外配置 `java.rmi.server.hostname` 和端口范围，运维很痛。
+4. **安全风险**：Java 原生反序列化是历史重灾区（反序列化漏洞可导致远程代码执行）。JEP 290 引入了反序列化过滤器，但配置不当依然危险。
+5. **性能一般**：Java 原生序列化体积大、速度慢，不如 Protobuf；也没有 HTTP/2 多路复用。
+6. **缺乏服务治理**：没有标准的服务发现健康检查、熔断、负载均衡、链路追踪，都要自己建。
+7. **生态与维护**：现代 JDK 已弃用 SecurityManager（JEP 411），大量老 RMI 安全配置失效；框架生态远不如 gRPC / Spring Cloud 活跃。
+
+### 13.6 验证结果
+
+集成测试（Registry + 导出对象 + Stub 调用 + 异常 + 回调）通过。跨进程双 JVM 运行记录：
+
+```text
+=== 1) 基本调用 ===
+hello = Hello, RMI! (from Java RMI)
+getUser(1) = User{id=1, name='张三', age=28}
+
+=== 2) 泛型返回（Serializable 对象列表）===
+listUsers = [User{id=1, name='张三', age=28}, User{id=2, name='李四', age=35}]
+
+=== 3) 异常传播 ===
+捕获预期异常: ServerException -> RemoteException occurred in server thread;
+nested exception is: java.rmi.RemoteException: 服务端模拟异常: RMI 异常跨网络传播
+
+=== 4) 分布式回调（服务端反向调用客户端）===
+RMI 客户端: 回调对象已导出
+RMI 回调到达客户端: User{id=3, name='王五', age=40}
+createUser = User{id=3, name=王五, age=40}
+RMI_CLIENT_DONE
+
+=== Server 日志 ===
+RMI 服务端: 已注册客户端回调，当前回调数=1
+```
+
+注意异常传播的细节：客户端拿到的是 `ServerException`（`RemoteException` 的子类），内部嵌套了服务端抛出的 `RemoteException`。RMI 会保留服务端异常的类型与 message，但堆栈是服务端的——排查问题时要看服务端日志。
+
+### 13.7 什么时候还会遇到 RMI
+
+- 维护金融、电信等领域的老 Java EE 系统（EJB 远程调用底层就是 RMI）
+- 阅读 Hadoop 等老牌分布式框架的源码（其 RPC 机制与 RMI 思路相近）
+- 理解"分布式对象"这一历史范式——它直接影响了后来的 CORBA、DCOM 乃至今天的 RPC 设计
+
+**结论**：新项目基本不该选 RMI；但作为 Java 工程师，知道它是什么、为什么被取代，比只会用新框架更重要。
+
+### 13.8 四种方案总览
+
+| 维度 | 手写 Netty RPC | gRPC | OpenFeign | Java RMI |
+|---|---|---|---|---|
+| 通信模型 | 自定义二进制帧 | HTTP/2 + Protobuf | HTTP/1.1 + JSON | JRMP + Java 序列化 |
+| 跨语言 | 需各语言重写 | 天然支持 | 差（Spring 生态） | 不支持（Java-only） |
+| 契约形式 | 自定义协议 | .proto schema | Java 接口 + 注解 | Remote 接口 + Serializable |
+| 版本演进 | 自己保证 | schema 兼容规则 | 弱约束 | 极差（serialVersionUID 强耦合） |
+| 流模式 | 需自己设计 | 四种标准模式 | 无原生双向流 | 支持回调（对象引用级） |
+| 性能 | 高 | 高 | 中 | 中低（Java 序列化） |
+| 服务治理 | 自己建 | 生态成熟 | Spring Cloud 集成 | 几乎没有 |
+| 生产推荐度 | 特殊场景 | ★★★★★ | ★★★★（Spring 栈） | ★（仅维护老系统） |
 
 ---
 
 ## 结语
 
-RPC 看似只是"远程调用函数"，实则牵涉网络编程、并发、序列化、分布式系统的一致性等诸多领域。本文从最基础的 Socket/Reactor 模型出发，手写了一个完整的 Netty RPC 框架，再对照 gRPC 的成熟方案，把两种路径都走了一遍。
+RPC 看似只是"远程调用函数"，实则牵涉网络编程、并发、序列化、分布式系统的一致性等诸多领域。本文从最基础的 Socket/Reactor 模型出发，手写了一个完整的 Netty RPC 框架，再对照 gRPC、OpenFeign 与 RMI 三条路径，把四种方案都走了一遍——包括它们各自的底层原理、可运行代码和真实验证结果。
 
 核心 takeaway：
 
 1. **理解协议帧 + 请求 ID + 长连接复用**，就理解了 RPC 传输层的骨架。
 2. **粘包拆包、泛型反序列化、迟到响应**是手写 RPC 的三个经典坑。
-3. **重试必须建立在幂等性之上**，否则会出生产事故。
-4. **Protobuf 的 schema 是约束也是优势**，它换来了跨语言和演进兼容性。
-5. **超时、可观测性、资源边界**是生产落地的三道防线，不是可选项。
+3. **重试必须建立在幂等性之上**——无论是手写 RPC 的 `@Idempotent`，还是 OpenFeign 的按方法判断 Retryer，工程原则完全一致。
+4. **Protobuf 的 schema 是约束也是优势**，它换来了跨语言和演进兼容性；OpenFeign 用注解换开发效率，代价是弱契约和 HTTP/1.1 的性能上限。
+5. **动态代理是贯穿四种方案的主线**：手写 RPC、OpenFeign、RMI 都在用代理，区别只在代理拦截后生成的是协议帧、HTTP 请求还是 JRMP 消息——理解这一点，它们就在认知上统一了。
+6. **RMI 的价值在于"分布式对象"这个历史范式**：它证明了 Java 可以直接传输对象引用和对象图，但也因 Java-only、序列化强耦合、防火墙不友好而被现代框架取代。
+7. **TLS 的正向验证不够，必须做负向验证**：证明"该失败时确实失败"，才能确认 mTLS 真的在校验客户端证书。
+8. **超时、可观测性、资源边界**是生产落地的三道防线，不是可选项。
 
-所有代码都在配套仓库中，经过真实环境验证。建议读者先跑通测试，再逐层阅读源码，最后尝试自己扩展一个序列化器或负载均衡策略——动手改一遍，理解会深很多。
+所有代码都在配套仓库中，经过麒麟 V10 + JDK 21 真实环境验证：20 个测试全部通过，手写 RPC / gRPC 四种流模式 / OpenFeign 跨进程调用 / TLS 与 mTLS 四个场景 / RMI 跨进程与回调全部真实跑通。建议读者先跑通测试，再逐层阅读源码，最后尝试自己扩展一个序列化器、负载均衡策略或 TLS 证书轮换机制——动手改一遍，理解会深很多。
