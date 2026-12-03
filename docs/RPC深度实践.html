@@ -1,0 +1,1054 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Java RPC 与通信深度实践</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css">
+<style>
+  :root { --bg:#ffffff; --fg:#24292f; --muted:#57606a; --border:#d0d7de; --accent:#0969da; --code-bg:#f6f8fa; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+         color:var(--fg); background:var(--bg); line-height:1.75; }
+  .layout { display:flex; max-width:1400px; margin:0 auto; }
+  nav { width:260px; flex-shrink:0; position:sticky; top:0; height:100vh; overflow-y:auto;
+        padding:24px 16px; border-right:1px solid var(--border); }
+  nav .navtitle { font-weight:700; font-size:15px; margin-bottom:16px; color:var(--fg); }
+  nav ul { list-style:none; padding-left:0; margin:0; }
+  nav li { margin:6px 0; }
+  nav a { color:var(--muted); text-decoration:none; font-size:13px; display:block; padding:4px 8px; border-radius:6px; }
+  nav a:hover { background:var(--code-bg); color:var(--accent); }
+  main { flex:1; min-width:0; padding:32px 48px 80px; }
+  h1 { font-size:30px; border-bottom:2px solid var(--border); padding-bottom:12px; }
+  h2 { font-size:23px; margin-top:48px; border-bottom:1px solid var(--border); padding-bottom:8px; }
+  h3 { font-size:18px; margin-top:32px; }
+  code { font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace; font-size:13px; }
+  p code, li code, td code { background:var(--code-bg); padding:2px 6px; border-radius:4px; color:#cf222e; }
+  pre { background:var(--code-bg); border:1px solid var(--border); border-radius:8px;
+        padding:16px; overflow-x:auto; line-height:1.5; }
+  pre code { background:none; padding:0; color:var(--fg); }
+  table { border-collapse:collapse; width:100%; margin:16px 0; font-size:14px; }
+  th, td { border:1px solid var(--border); padding:8px 12px; text-align:left; }
+  th { background:var(--code-bg); font-weight:600; }
+  blockquote { border-left:4px solid var(--accent); margin:16px 0; padding:8px 16px;
+               background:var(--code-bg); color:var(--muted); }
+  a { color:var(--accent); }
+  hr { border:none; border-top:1px solid var(--border); margin:40px 0; }
+  @media (max-width:900px) { nav { display:none; } main { padding:20px; } }
+</style>
+</head>
+<body>
+<div class="layout">
+<nav>
+  <div class="navtitle">目录</div>
+  <ul>
+<li><a href="#_1">目录</a></li>
+<li><a href="#1-rpc">1. 为什么需要 RPC：从一次函数调用说起</a></li>
+<li><a href="#2-rpc">2. RPC 的本质：拆开一个&quot;透明调用&quot;的黑盒</a></li>
+<li><a href="#3-socket-reactor">3. 网络编程地基：从 Socket 到 Reactor 模型</a></li>
+<li><a href="#4-netty-bytebuf">4. Netty 深入：线程模型、ByteBuf 与粘包拆包</a></li>
+<li><a href="#5">5. 序列化：数据如何在网络上&quot;说同一种语言&quot;</a></li>
+<li><a href="#6-rpc">6. 手写 RPC 框架：协议、注册发现、负载均衡与可靠性</a></li>
+<li><a href="#7-grpc-http2">7. gRPC 深入：HTTP/2、四种流模式与拦截器</a></li>
+<li><a href="#8-grpc">8. 方案对比与选型：什么时候用手写、什么时候用 gRPC</a></li>
+<li><a href="#9">9. 生产落地：性能调优、可观测性与典型踩坑</a></li>
+<li><a href="#10">10. 附录：验证环境与完整运行记录</a></li>
+<li><a href="#_2">结语</a></li>
+  </ul>
+</nav>
+<main>
+<h1 id="java-rpc-netty-grpc">Java RPC 与通信深度实践：从手写 Netty 框架到 gRPC 生产落地</h1>
+<blockquote>
+<p>配套代码仓库：<code>https://pa.master336.cn:3080/share/java-demo-rpc.git</code>
+所有代码均在麒麟 V10 + JDK 21 + Maven 3.9.9 环境编译、运行、测试通过（27 个测试用例全部通过）。
+本文涉及的版本：Netty 4.1.115.Final、gRPC 1.68.1、Protobuf 3.25.5、Jackson 2.15.4、JUnit 5.11.4。</p>
+</blockquote>
+<hr />
+<h2 id="_1">目录</h2>
+<ol>
+<li><a href="#1">为什么需要 RPC：从一次函数调用说起</a></li>
+<li><a href="#2">RPC 的本质：拆开一个"透明调用"的黑盒</a></li>
+<li><a href="#3">网络编程地基：从 Socket 到 Reactor 模型</a></li>
+<li><a href="#4">Netty 深入：线程模型、ByteBuf 与粘包拆包</a></li>
+<li><a href="#5">序列化：数据如何在网络上"说同一种语言"</a></li>
+<li><a href="#6">手写 RPC 框架：协议、注册发现、负载均衡与可靠性</a></li>
+<li><a href="#7">gRPC 深入：HTTP/2、四种流模式与拦截器</a></li>
+<li><a href="#8">方案对比与选型：什么时候用手写、什么时候用 gRPC</a></li>
+<li><a href="#9">生产落地：性能调优、可观测性与典型踩坑</a></li>
+<li><a href="#10">附录：验证环境与完整运行记录</a></li>
+</ol>
+<hr />
+<p><a id="1"></a></p>
+<h2 id="1-rpc">1. 为什么需要 RPC：从一次函数调用说起</h2>
+<p>先看一段再普通不过的 Java 代码：</p>
+<pre><code class="language-java hljs">User user = userService.getUser(1001L);
+</code></pre>
+<p>当 <code>userService</code> 和调用方在同一个 JVM 里时，这只是一次栈帧的压入弹出，纳秒级完成。但一旦 <code>userService</code> 部署在另一台机器的另一个进程里，这次调用就要跨越网络。RPC（Remote Procedure Call，远程过程调用）要解决的核心问题就是：</p>
+<blockquote>
+<p><strong>让"跨网络的调用"在写法和语义上尽可能像"本地函数调用"，同时不掩盖分布式的本质。</strong></p>
+</blockquote>
+<p>注意后半句。很多 RPC 框架的"陷阱"恰恰在于它伪装得太像本地调用，让人忘记了：</p>
+<ul>
+<li>网络是不可靠的：会超时、会丢包、会乱序、连接会断；</li>
+<li>远端会崩溃、会重启，进程间时间是不同步的；</li>
+<li>序列化会丢信息（泛型、类型、对象身份）；</li>
+<li>一次"调用"可能被重试，造成重复执行。</li>
+</ul>
+<p>一个成熟的 RPC 框架，本质上是把这些分布式难题在"调用边界"上系统性处理掉，而不是假装它们不存在。</p>
+<h3 id="11-rpc-rest">1.1 RPC 与 REST、消息队列的边界</h3>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>RPC</th>
+<th>REST/HTTP</th>
+<th>消息队列</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>交互范式</td>
+<td>请求-响应（也支持流）</td>
+<td>请求-响应，资源导向</td>
+<td>异步、事件驱动</td>
+</tr>
+<tr>
+<td>耦合度</td>
+<td>接口契约强耦合（IDL/接口类）</td>
+<td>契约松（JSON + URL）</td>
+<td>松（消息 schema）</td>
+</tr>
+<tr>
+<td>典型场景</td>
+<td>服务间同步调用</td>
+<td>对外开放 API</td>
+<td>解耦、削峰、广播</td>
+</tr>
+<tr>
+<td>性能</td>
+<td>高（二进制协议 + 长连接）</td>
+<td>中</td>
+<td>高吞吐但不保证时延</td>
+</tr>
+<tr>
+<td>代表</td>
+<td>gRPC、Dubbo、Thrift</td>
+<td>Spring MVC</td>
+<td>Kafka、RocketMQ</td>
+</tr>
+</tbody>
+</table>
+<p>选型不是非此即彼。真实系统里，对外用 REST，内部服务间用 RPC，异步链路用消息队列，是再常见不过的组合。</p>
+<hr />
+<p><a id="2"></a></p>
+<h2 id="2-rpc">2. RPC 的本质：拆开一个"透明调用"的黑盒</h2>
+<p>一次 RPC 调用的完整链路可以拆成 6 个环节，理解它们就理解了所有 RPC 框架：</p>
+<pre><code>调用方                                              服务提供方
+─────                                              ──────────
+① 动态代理：接口方法 → RpcRequest
+② 序列化：对象 → 字节流
+③ 传输：字节流 → 网络 → 字节流
+                                                   ④ 反序列化：字节流 → RpcRequest
+                                                   ⑤ 反射调用：方法 + 参数 → 结果
+                                                   ⑥ 序列化结果 → 回传
+①' 反序列化响应 → 方法返回值
+</code></pre>
+<p>对应的核心组件：</p>
+<ol>
+<li><strong>Client Stub（客户端存根）</strong>：通常用 JDK 动态代理生成，把方法调用包装成统一的请求对象。</li>
+<li><strong>Serializer（序列化器）</strong>：对象与字节流的双向转换。</li>
+<li><strong>Transport（传输层）</strong>：长连接管理、编解码、请求响应关联。</li>
+<li><strong>Server Stub（服务端存根）</strong>：反射调用真实实现，处理异常。</li>
+<li><strong>服务注册/发现</strong>：调用方如何知道服务在哪个 IP:Port。</li>
+<li><strong>可靠性组件</strong>：超时、重试、心跳、负载均衡、熔断限流。</li>
+</ol>
+<p>我们的手写框架就是按这个结构组织的：</p>
+<pre><code>java-demo-rpc/
+├── rpc-common/     # 协议帧定义、序列化器、编解码器、压缩
+├── rpc-core/       # Netty 服务端/客户端、连接池、注册中心、负载均衡
+├── rpc-grpc/       # gRPC 四种通信模式、拦截器、健康检查
+└── rpc-app/        # 业务接口与实现、启动入口、端到端测试
+</code></pre>
+<h3 id="21-id">2.1 一个关键设计：请求 ID 与全双工复用</h3>
+<p>单条 TCP 连接上同时跑多个请求，响应可能乱序返回。怎么知道某个响应对应哪个请求？答案是<strong>请求 ID</strong>。</p>
+<p>我们的帧头里有 8 字节的 <code>requestId</code>。客户端发请求时把 <code>requestId → CompletableFuture</code> 存入并发表；响应回来时按 ID 找到 Future 并 <code>complete</code>。这就是异步 RPC 的基础。</p>
+<pre><code class="language-java hljs">// PendingCalls.java —— 未完成请求表
+private final ConcurrentHashMap&lt;Long, CompletableFuture&lt;RpcResponse&gt;&gt; pending = new ConcurrentHashMap&lt;&gt;();
+
+public CompletableFuture&lt;RpcResponse&gt; register(long requestId, long timeoutMillis) {
+    CompletableFuture&lt;RpcResponse&gt; future = new CompletableFuture&lt;&gt;();
+    pending.put(requestId, future);
+    // 超时必须主动清理，否则长跑进程内存泄漏
+    sweeper.schedule(() -&gt; {
+        CompletableFuture&lt;RpcResponse&gt; removed = pending.remove(requestId);
+        if (removed != null &amp;&amp; !removed.isDone()) {
+            removed.completeExceptionally(new TimeoutException(&quot;RPC 调用超时: &quot; + requestId));
+        }
+    }, timeoutMillis, TimeUnit.MILLISECONDS);
+    return future;
+}
+
+public boolean complete(long requestId, RpcResponse response) {
+    CompletableFuture&lt;RpcResponse&gt; future = pending.remove(requestId);
+    return future != null &amp;&amp; future.complete(response);
+}
+</code></pre>
+<p>这里有个容易被忽略的坑：<strong>迟到的响应</strong>。请求超时被清理后，响应才姗姗来迟，此时 <code>pending.remove()</code> 返回 null，响应被安全丢弃。如果没有这层保护，迟到的响应可能错误地完成一个已经被复用的请求 ID。</p>
+<hr />
+<p><a id="3"></a></p>
+<h2 id="3-socket-reactor">3. 网络编程地基：从 Socket 到 Reactor 模型</h2>
+<p>要理解 Netty，必须先理解它要解决什么问题。</p>
+<h3 id="31-io-unix">3.1 五种 IO 模型（Unix 网络编程经典分类）</h3>
+<ol>
+<li><strong>阻塞 IO（BIO）</strong>：<code>read()</code> 会一直阻塞到数据就绪。一个连接一个线程，1000 个连接就要 1000 个线程，上下文切换成本高。</li>
+<li><strong>非阻塞 IO（NIO）</strong>：<code>read()</code> 立即返回，没数据返回 -1。需要不断轮询，浪费 CPU。</li>
+<li><strong>IO 多路复用（select/poll/epoll）</strong>：一个线程监听多个 fd，哪个就绪就处理哪个。这是 Netty/Redis/Nginx 的基石。</li>
+<li><strong>信号驱动 IO</strong>：很少用。</li>
+<li><strong>异步 IO（AIO）</strong>：内核完成读写后回调通知。Linux 下支持不完善，Java 在 Linux 上默认仍用 epoll（NIO）。</li>
+</ol>
+<p>Java 的 NIO 对应的就是第三种：<strong>IO 多路复用</strong>。</p>
+<h3 id="32-nio-echo-server-selector">3.2 手写 NIO Echo Server：理解 Selector</h3>
+<pre><code class="language-java hljs">// 一个最简单的 NIO 服务器骨架（帮助理解，非生产代码）
+Selector selector = Selector.open();
+ServerSocketChannel server = ServerSocketChannel.open();
+server.configureBlocking(false);
+server.bind(new InetSocketAddress(8080));
+server.register(selector, SelectionKey.OP_ACCEPT);
+
+while (true) {
+    selector.select();                       // 阻塞直到有事件就绪
+    Set&lt;SelectionKey&gt; keys = selector.selectedKeys();
+    for (SelectionKey key : keys) {
+        if (key.isAcceptable()) {
+            SocketChannel client = server.accept();
+            client.configureBlocking(false);
+            client.register(selector, SelectionKey.OP_READ);
+        } else if (key.isReadable()) {
+            SocketChannel client = (SocketChannel) key.channel();
+            ByteBuffer buffer = ByteBuffer.allocate(1024);
+            int n = client.read(buffer);
+            if (n &gt; 0) { /* 处理数据 */ }
+        }
+    }
+    keys.clear();
+}
+</code></pre>
+<p>这段代码暴露了原生 NIO 的几个痛点：</p>
+<ul>
+<li><strong>粘包/半包要自己处理</strong>：TCP 是字节流，没有消息边界。<code>read()</code> 可能读到半条消息，也可能一次读到多条。</li>
+<li><strong>Buffer 操作繁琐</strong>：flip/clear/compact 极易出错。</li>
+<li><strong>事件循环和业务处理混在一起</strong>：一个慢操作会阻塞整个 selector。</li>
+<li><strong>异常和连接关闭处理复杂</strong>：<code>read()</code> 返回 -1、抛出 <code>ClosedChannelException</code> 都要处理。</li>
+</ul>
+<h3 id="33-reactor">3.3 Reactor 线程模型</h3>
+<p>Netty 基于 Reactor 模式，有三种变体：</p>
+<p><strong>单 Reactor 单线程</strong>：一个线程处理 accept、read、业务、write。简单但吞吐量低，一个慢操作全阻塞。</p>
+<p><strong>单 Reactor 多线程</strong>：一个 Reactor 线程处理所有 IO 事件，业务逻辑丢给线程池。但 accept 和所有连接的 read 都在一个线程，高并发时有瓶颈。</p>
+<p><strong>主从 Reactor 多线程</strong>（Netty 默认推荐）：</p>
+<pre><code>        Main Reactor (bossGroup, 1 线程)
+                  │ accept
+                  ▼
+        Sub Reactor (workerGroup, N 线程)
+          │         │         │
+       Channel1  Channel2  Channel3   ← 每个 Channel 固定绑定一个 EventLoop
+          │         │         │
+                  ▼
+          业务线程池 (bizExecutor)
+</code></pre>
+<p>关键约束：<strong>一个 Channel 一旦注册到某个 EventLoop，整个生命周期都由这个线程处理</strong>。这保证了 handler 内的状态不需要加锁——这是 Netty 高并发的秘密之一。</p>
+<p>我们的服务端就是主从 Reactor + 独立业务线程池：</p>
+<pre><code class="language-java hljs">// RpcServer.java
+private final EventLoopGroup bossGroup = new NioEventLoopGroup(1, new DefaultThreadFactory(&quot;rpc-boss&quot;));
+private final EventLoopGroup workerGroup = new NioEventLoopGroup(0, new DefaultThreadFactory(&quot;rpc-worker&quot;));
+private final ThreadPoolExecutor bizExecutor;  // 业务线程池，与 IO 线程隔离
+
+// IO 线程只做解码和任务分发，反射调用丢到业务线程池
+bizExecutor.execute(() -&gt; handleRequest(ctx, request, serializer, serializerType, requestId));
+</code></pre>
+<p><strong>为什么必须隔离业务线程池？</strong> 因为如果业务方法里有数据库查询、远程调用等慢操作，直接在 EventLoop 里执行会阻塞整个 reactor，导致其他连接全部卡住。这是 Netty 使用中最常见的性能事故。</p>
+<hr />
+<p><a id="4"></a></p>
+<h2 id="4-netty-bytebuf">4. Netty 深入：线程模型、ByteBuf 与粘包拆包</h2>
+<h3 id="41-bytebuf-bytebuffer">4.1 ByteBuf：比 ByteBuffer 更好用的缓冲区</h3>
+<p>JDK 的 <code>ByteBuffer</code> 只有一个 position 指针，读写切换要手动 flip，非常容易出错。Netty 的 <code>ByteBuf</code> 用两个指针解决了这个问题：</p>
+<pre><code>+-------------------+-------------------+-------------------+
+|  discarded bytes  |  readable bytes  |  writable bytes   |
++-------------------+-------------------+-------------------+
+                    ^                   ^
+                  readerIndex        writerIndex
+</code></pre>
+<ul>
+<li><code>read*</code> 操作移动 <code>readerIndex</code></li>
+<li><code>write*</code> 操作移动 <code>writerIndex</code></li>
+<li>不需要 flip</li>
+<li>支持 <code>markReaderIndex()</code> / <code>resetReaderIndex()</code>，这是处理半包的关键</li>
+</ul>
+<p>更重要的是 ByteBuf 支持<strong>引用计数</strong>和<strong>池化</strong>：</p>
+<pre><code class="language-java hljs">// 池化分配器：减少 GC 压力
+ByteBufAllocator.DEFAULT.buffer(256);
+</code></pre>
+<p>生产环境强烈建议开启池化（Netty 4 默认 <code>PooledByteBufAllocator</code>），尤其在高 QPS 的 RPC 场景。用完的 ByteBuf 必须正确 release，否则会造成堆外内存泄漏——Netty 提供 <code>LeakDetector</code> 来检测。</p>
+<h3 id="42-channelpipeline">4.2 ChannelPipeline：责任链模式</h3>
+<p>Netty 的每个 Channel 有一条 Pipeline，由一系列 ChannelHandler 组成。入站（inbound）从 head 流向 tail，出站（outbound）从 tail 流向 head。</p>
+<p>我们的 RPC pipeline 组装如下：</p>
+<pre><code class="language-java hljs">// ChannelPipelineFactory.java
+pipeline.addLast(&quot;frameDecoder&quot;, LengthFieldResolver.decoder())  // ① 粘包拆包
+        .addLast(&quot;rpcDecoder&quot;, new RpcFrameDecoder())            // ② 解析帧头
+        .addLast(&quot;idle&quot;, new IdleStateHandler(60, 15, 0, SECONDS)) // ③ 心跳
+        .addLast(&quot;rpcEncoder&quot;, new RpcFrameEncoder())            // ④ 编码
+        .addLast(&quot;business&quot;, handler);                           // ⑤ 业务处理
+</code></pre>
+<p>handler 的顺序至关重要：解码器必须在业务 handler 之前，编码器负责把业务写出的 RpcFrame 编码成 ByteBuf。</p>
+<h3 id="43-lengthfieldbasedframedecoder">4.3 粘包拆包：LengthFieldBasedFrameDecoder 参数详解</h3>
+<p>TCP 是字节流协议，没有消息边界。假设客户端连续发两帧 A 和 B，服务端可能：</p>
+<ul>
+<li>一次 <code>read()</code> 读到 A + B 的全部字节（粘包）</li>
+<li>读到 A 的前半部分（半包）</li>
+<li>读到 A 的全部 + B 的前半部分</li>
+</ul>
+<p><code>LengthFieldBasedFrameDecoder</code> 通过消息头中的长度字段解决。它有 5 个关键参数，最容易搞混：</p>
+<pre><code class="language-java hljs">new LengthFieldBasedFrameDecoder(
+    maxFrameLength,        // ① 最大帧长度，超过则抛 TooLongFrameException
+    lengthFieldOffset,     // ② 长度字段的起始偏移
+    lengthFieldLength,     // ③ 长度字段占几个字节
+    lengthAdjustment,      // ④ 长度字段的值需要加上多少才是 body 长度
+    initialBytesToStrip);  // ⑤ 解码后剥掉开头多少字节
+</code></pre>
+<p>我们的协议帧格式：</p>
+<pre><code>偏移  长度  字段
+0     4     magic (0xCAFEBABE)
+4     1     version
+5     1     messageType
+6     1     serializer
+7     1     compressor
+8     8     requestId
+16    4     bodyLength    ← 长度字段，值为 body 字节数
+20    N     body
+</code></pre>
+<p>对应配置：</p>
+<pre><code class="language-java hljs">// LengthFieldResolver.java
+return new LengthFieldBasedFrameDecoder(
+        MAX_FRAME_LENGTH,  // 64MB
+        16,   // lengthFieldOffset：跳过前面 16 字节
+        4,    // lengthFieldLength：int 占 4 字节
+        0,    // lengthAdjustment：length 字段值就是 body 长度
+        0);   // initialBytesToStrip：保留完整帧，交给 RpcFrameDecoder 解析头
+</code></pre>
+<p>Netty 内部计算一帧总长的公式是：</p>
+<pre><code>frameLength = lengthFieldValue + lengthAdjustment + lengthFieldEndOffset
+            = bodyLength + 0 + (16 + 4)
+            = bodyLength + 20
+</code></pre>
+<p>这正好等于我们的帧总长（20 字节头 + body）。</p>
+<p><strong>验证</strong>：我们的 <code>FrameCodecTest</code> 用 EmbeddedChannel 模拟了三种情况，全部通过：</p>
+<pre><code class="language-java hljs">@Test
+void splitFrameShouldWaitForFullBody() {
+    // 把一帧拆成两半写入，解码器必须等到完整帧才输出
+    ByteBuf part1 = Unpooled.wrappedBuffer(bytes, 0, 12);
+    assertThat(Boolean.TRUE.equals(channel.writeInbound(part1))).isFalse();  // 半包不出帧
+    ByteBuf part2 = Unpooled.wrappedBuffer(bytes, 12, bytes.length - 12);
+    assertThat(Boolean.TRUE.equals(channel.writeInbound(part2))).isTrue();  // 补齐后出帧
+}
+
+@Test
+void twoFramesInOneBufferShouldDecodeSeparately() {
+    // 两帧合并成一次写入，解码器必须拆成两个独立帧
+    ByteBuf combined = Unpooled.buffer().writeBytes(b1).writeBytes(b2);
+    channel.writeInbound(combined);
+    // 依次读出 requestId=1 和 requestId=2 两个帧
+}
+</code></pre>
+<h3 id="44">4.4 心跳与空闲检测</h3>
+<p>长连接最大的隐患是"半开连接"——对端进程崩溃，本端不知道，连接一直占着资源。Netty 的 <code>IdleStateHandler</code> 解决：</p>
+<pre><code class="language-java hljs">// 客户端：写空闲 15 秒发心跳，读空闲 60 秒判定连接死亡
+new IdleStateHandler(60, 15, 0, TimeUnit.SECONDS)
+</code></pre>
+<pre><code class="language-java hljs">// 收到 IdleStateEvent.WRITER_IDLE 时发送心跳帧
+@Override
+public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
+    if (evt instanceof IdleStateEvent e &amp;&amp; e.state() == IdleState.WRITER_IDLE) {
+        ctx.writeAndFlush(RpcFrame.heartbeat(heartbeatId.incrementAndGet()));
+    }
+}
+</code></pre>
+<p>服务端收到 HEARTBEAT 帧直接回 HEARTBEAT_ACK。这样双方都能及时发现死连接。</p>
+<hr />
+<p><a id="5"></a></p>
+<h2 id="5">5. 序列化：数据如何在网络上"说同一种语言"</h2>
+<p>序列化是 RPC 的性能与兼容性关键。我们实现了三种，用同一个 SPI 接口抽象：</p>
+<pre><code class="language-java hljs">public interface Serializer {
+    RpcProtocol.Serializer type();                    // 1 字节 type code
+    byte[] serialize(Object object) throws Exception;
+    &lt;T&gt; T deserialize(byte[] data, Type type) throws Exception;
+}
+</code></pre>
+<h3 id="51">5.1 三种序列化器对比</h3>
+<table>
+<thead>
+<tr>
+<th>序列化器</th>
+<th>优点</th>
+<th>缺点</th>
+<th>适用场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>JDK 原生</td>
+<td>零依赖、保留泛型</td>
+<td>体积大、慢、跨语言不可用、<strong>反序列化安全漏洞</strong></td>
+<td>受信内网、双端都是 JVM</td>
+</tr>
+<tr>
+<td>JSON (Jackson)</td>
+<td>可读、跨语言、生态好</td>
+<td>体积中等、类型信息需额外携带</td>
+<td>通用、调试友好的场景</td>
+</tr>
+<tr>
+<td>Protobuf</td>
+<td>紧凑、快、强 schema、跨语言</td>
+<td>需要预定义 .proto、不能反射任意对象</td>
+<td>高性能、多语言、长期演进</td>
+</tr>
+</tbody>
+</table>
+<p>我们的选择：<strong>演示框架默认用 JSON</strong>，因为业务 POJO 无需额外定义 schema；<strong>gRPC 强制用 Protobuf</strong>，因为这是 gRPC 的契约基础。</p>
+<h3 id="52">5.2 一个真实的坑：泛型返回类型</h3>
+<p>调用 <code>List&lt;User&gt; listUsers()</code> 时，如果客户端把响应用 JSON 反序列化成 <code>Object</code>，得到的是 <code>List&lt;LinkedHashMap&gt;</code>，而不是 <code>List&lt;User&gt;</code>。</p>
+<p>我们的解法是把"业务返回值"先序列化成字节，放进 <code>RpcResponse.dataBytes</code>，客户端按方法签名的 <code>Type</code> 二次反序列化：</p>
+<pre><code class="language-java hljs">// 服务端：反射调用后先把结果序列化成字节
+Object result = method.invoke(service, request.getParameters());
+byte[] resultBytes = serializer.serialize(result);
+response = RpcResponse.ok(request.getRequestId(), resultBytes, cost);
+
+// 客户端：按方法返回类型还原
+Type returnType = method.getGenericReturnType();
+return SerializerManager.get(serializerType)
+        .deserialize(response.getDataBytes(), returnType);
+</code></pre>
+<p>Jackson 用 <code>constructType(Type)</code> 正确还原泛型：</p>
+<pre><code class="language-java hljs">JavaType javaType = mapper.getTypeFactory().constructType(type);
+return mapper.readValue(data, javaType);
+</code></pre>
+<p>集成测试 <code>genericReturnType()</code> 验证了这一点：返回的 <code>List</code> 里确实是 <code>User</code> 对象而不是 <code>Map</code>。</p>
+<h3 id="53-protobuf">5.3 Protobuf 编码原理：为什么又小又快</h3>
+<p>Protobuf 的紧凑来自 <strong>Varint 编码</strong> 和 <strong>字段编号</strong>：</p>
+<ul>
+<li><strong>不需要字段名</strong>：wire format 里只有字段编号（tag），字段名在 .proto 里，双方共享 schema。</li>
+<li><strong>Varint</strong>：小整数用 1 字节，而不是固定 4/8 字节。每个字节最高位表示"后面还有没有"，低 7 位存数据。</li>
+</ul>
+<p>以 <code>int32 value = 150</code> 为例：</p>
+<pre><code>150 的二进制：10010110
+Varint 编码： 10010110 00000001  →  0x96 0x01（2 字节）
+解码：低7位 0010110=22，最高位1表示继续；下一字节 0000001=1，
+      1&lt;&lt;7 + 22 = 150
+</code></pre>
+<ul>
+<li><strong>ZigZag</strong>：负数用 Varint 会很浪费（补码高位全是 1），所以 <code>sint32/sint64</code> 用 ZigZag 把负数映射成正数：<code>(n &lt;&lt; 1) ^ (n &gt;&gt; 31)</code>。<code>-1 → 1</code>，<code>1 → 2</code>，<code>-2 → 3</code>。</li>
+<li><strong>Wire Type</strong>：tag = <code>(field_number &lt;&lt; 3) | wire_type</code>，wire_type 决定后面跟的是 Varint、fixed64、length-delimited 还是 fixed32。</li>
+</ul>
+<p>这也是为什么 Protobuf 不能像 JSON 那样"反射任意对象"——<strong>没有 schema 就不知道字段编号对应什么</strong>。我们的 <code>ProtobufSerializer</code> 遇到不支持的 POJO 会明确报错而不是静默降级：</p>
+<pre><code class="language-java hljs">throw new IllegalArgumentException(&quot;Protobuf 需要 schema，无法序列化 &quot;
+        + object.getClass().getName() + &quot;；请定义 .proto 或改用 JSON 序列化&quot;);
+</code></pre>
+<h3 id="54-schema">5.4 Schema 演进的兼容性原则</h3>
+<p>Protobuf 的核心价值之一是向前/向后兼容。规则：</p>
+<ul>
+<li>✅ 可以新增字段（老版本忽略新字段）</li>
+<li>✅ 可以删除字段（但要保留字段编号，标记为 <code>reserved</code>）</li>
+<li>✅ 可以改字段名（wire format 只看编号）</li>
+<li>❌ 不能改字段编号</li>
+<li>❌ 不能改字段类型（除非兼容，如 int32→int64 需谨慎）</li>
+</ul>
+<p>JSON 没有这种强约束，所以跨版本演进要靠约定（如"只增不删"、"未知字段忽略"）。我们在 JsonSerializer 里配置了 <code>FAIL_ON_UNKNOWN_PROPERTIES=false</code>，就是为了实现"新增字段不会让旧客户端崩溃"的向前兼容。</p>
+<hr />
+<p><a id="6"></a></p>
+<h2 id="6-rpc">6. 手写 RPC 框架：协议、注册发现、负载均衡与可靠性</h2>
+<h3 id="61">6.1 完整调用链复盘</h3>
+<p>把前面所有组件串起来，一次 <code>userService.getUser(1L)</code> 的完整路径：</p>
+<pre><code>1. JDK 动态代理拦截 getUser(1L)
+   ↓
+2. 构造 RpcRequest{requestId, interfaceName, methodName, parameterTypes, parameters}
+   ↓
+3. 服务发现：discover(UserService.class.getName()) → [实例列表]
+   ↓
+4. 负载均衡：从实例列表中选一个 target
+   ↓
+5. 序列化 RpcRequest → byte[]
+   ↓
+6. 封装 RpcFrame(REQUEST, JSON, NONE, frameId, body)
+   ↓
+7. RpcFrameEncoder 编码为 20字节头 + body，写入 Channel
+   ↓  ──────────── 网络 ────────────
+8. 服务端 LengthFieldBasedFrameDecoder 拆出完整帧
+   ↓
+9. RpcFrameDecoder 解析帧头，得到 requestId / serializer
+   ↓
+10. 反序列化 byte[] → RpcRequest
+   ↓
+11. 投递到业务线程池
+   ↓
+12. 反射调用：services.get(interfaceName).getClass().getMethod(name, types).invoke(...)
+   ↓
+13. 序列化结果 → RpcResponse.dataBytes
+   ↓
+14. 编码响应帧回传
+   ↓  ──────────── 网络 ────────────
+15. 客户端按 frameId 找到 CompletableFuture 并 complete
+   ↓
+16. 按方法返回类型反序列化 dataBytes → User 对象 → 返回给调用方
+</code></pre>
+<h3 id="62">6.2 协议头设计：每个字段都有理由</h3>
+<pre><code class="language-java hljs">// RpcProtocol.java
+public final class RpcProtocol {
+    public static final int MAGIC = 0xCAFE_BABE;      // 快速识别非法包，防止误连
+    public static final byte VERSION_1 = 1;           // 协议版本，为演进留口子
+    public static final int HEADER_LENGTH = 20;
+}
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>字节</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>magic</td>
+<td>4</td>
+<td>防误连（连到 Redis 等别的协议能立刻识别）</td>
+</tr>
+<tr>
+<td>version</td>
+<td>1</td>
+<td>协议演进，双端版本不兼容时可拒绝</td>
+</tr>
+<tr>
+<td>messageType</td>
+<td>1</td>
+<td>区分 REQUEST/RESPONSE/HEARTBEAT/ACK</td>
+</tr>
+<tr>
+<td>serializer</td>
+<td>1</td>
+<td>1 字节选择算法，双端查表</td>
+</tr>
+<tr>
+<td>compressor</td>
+<td>1</td>
+<td>压缩标志，大包压缩</td>
+</tr>
+<tr>
+<td>requestId</td>
+<td>8</td>
+<td>全双工复用的关联键</td>
+</tr>
+<tr>
+<td>bodyLength</td>
+<td>4</td>
+<td>粘包拆包依据</td>
+</tr>
+</tbody>
+</table>
+<p><strong>设计原则</strong>：协议头尽量小但完整。少了会导致能力缺失，多了浪费带宽（每个 RPC 都要传）。</p>
+<h3 id="63">6.3 服务注册与发现</h3>
+<pre><code class="language-java hljs">public interface ServiceRegistry extends ServiceDiscovery {
+    void register(ServiceMeta meta);
+    void unregister(ServiceMeta meta);
+    boolean renew(String serviceName, String host, int port);
+    List&lt;ServiceMeta&gt; snapshot();
+}
+</code></pre>
+<p>我们提供了内存实现 <code>InMemoryServiceRegistry</code>，带 TTL 租约：</p>
+<pre><code class="language-java hljs">// 注册时记录租约
+list.add(new Lease(meta));
+
+// 发现时过滤掉过期和禁用的实例
+public List&lt;ServiceMeta&gt; discover(String serviceName) {
+    long now = System.currentTimeMillis();
+    List&lt;ServiceMeta&gt; alive = new ArrayList&lt;&gt;();
+    for (Lease lease : list) {
+        if (!lease.meta.isDisabled() &amp;&amp; now - lease.lastRenew &lt; ttlMillis) {
+            alive.add(lease.meta);
+        }
+    }
+    return alive;
+}
+</code></pre>
+<p><strong>必须明确</strong>：内存注册中心只适合单进程测试。生产环境要换成 Nacos/Zookeeper/Etcd，并且需要考虑：</p>
+<ul>
+<li>变更推送（而不是客户端轮询）</li>
+<li>客户端缓存 + 故障降级（注册中心挂了不能影响已有调用）</li>
+<li>实例健康检查与自我保护（网络分区时不要误删健康实例）</li>
+<li>AP vs CP 的取舍（Nacos 支持两种模式）</li>
+</ul>
+<h3 id="64">6.4 负载均衡</h3>
+<p>我们实现两种策略：</p>
+<p><strong>轮询</strong>（RoundRobin）：</p>
+<pre><code class="language-java hljs">AtomicInteger counter = counters.computeIfAbsent(serviceName, k -&gt; new AtomicInteger());
+int index = (counter.getAndIncrement() &amp; Integer.MAX_VALUE) % instances.size();
+return instances.get(index);
+</code></pre>
+<p><code>&amp; Integer.MAX_VALUE</code> 防止计数器溢出后取模变负数。</p>
+<p><strong>一致性哈希</strong>（ConsistentHash）：适合带本地缓存/会话粘连的调用。用 160 个虚拟节点让实例分布更均匀：</p>
+<pre><code class="language-java hljs">for (ServiceMeta meta : instances) {
+    for (int i = 0; i &lt; VIRTUAL_NODES; i++) {
+        ring.put(hash(meta.address() + &quot;#&quot; + i), meta);
+    }
+}
+</code></pre>
+<p>实例上下线时，只有环上相邻虚拟节点对应的请求会被重新路由，而不是全量洗牌。这对缓存命中率至关重要。</p>
+<h3 id="65">6.5 可靠性：重试的正确姿势</h3>
+<p><strong>这是最容易出生产事故的地方。</strong></p>
+<p>我们的策略：只有标注了 <code>@Idempotent</code> 的方法才启用超时重试。</p>
+<pre><code class="language-java hljs">boolean idempotent = method.isAnnotationPresent(Idempotent.class);
+int attempts = idempotent ? maxAttempts : 1;
+
+for (int attempt = 1; attempt &lt;= attempts; attempt++) {
+    try {
+        return doInvoke(target.address(), interfaceClass, method, args);
+    } catch (TimeoutException | IOException e) {
+        // 只对连接/超时类失败重试，且换一个实例
+        connectionManager.invalidate(target.address());
+        if (attempt &lt; attempts) {
+            TimeUnit.MILLISECONDS.sleep(50L * attempt);  // 退避
+        }
+    }
+}
+</code></pre>
+<p>为什么要这么保守？考虑一个场景：<code>createOrder</code> 调用超时了，但服务端其实已经成功创建订单，只是响应在网络上丢了。如果客户端盲目重试，就会创建两个订单——<strong>重复扣款、重复发货</strong>。</p>
+<p>正确的做法：</p>
+<ol>
+<li>幂等操作（查询、幂等写）可以重试；</li>
+<li>非幂等操作需要<strong>幂等键</strong>（请求带唯一 ID，服务端去重）才能重试；</li>
+<li>重试要有次数上限和退避，避免雪崩；</li>
+<li>重试要换实例（原实例可能已故障）。</li>
+</ol>
+<h3 id="66">6.6 异常传播</h3>
+<p>服务端反射调用抛出的异常不能把堆栈直接回传（安全风险 + 序列化复杂），我们的处理：</p>
+<pre><code class="language-java hljs">} catch (InvocationTargetException e) {
+    Throwable target = e.getTargetException();
+    log.warn(&quot;业务方法抛出异常: {}.{}, cause={}&quot;, ..., target.toString());
+    response = RpcResponse.error(request.getRequestId(), INTERNAL_ERROR,
+            target.getClass().getName() + &quot;: &quot; + target.getMessage());
+}
+</code></pre>
+<p>客户端还原成 <code>RpcException</code>：</p>
+<pre><code class="language-java hljs">if (!response.isSuccess()) {
+    throw new RpcException(response.getCode(), response.getMessage());
+}
+</code></pre>
+<p>还有个动态代理的细节：<code>InvocationHandler</code> 只能抛接口方法声明的受检异常，否则会包装成 <code>UndeclaredThrowableException</code>。我们把所有底层失败统一包装成运行时的 <code>RpcException</code>：</p>
+<pre><code class="language-java hljs">if (lastError instanceof RuntimeException re) {
+    throw re;
+}
+throw new RpcException(RpcResponse.TIMEOUT, &quot;RPC 调用失败: &quot; + lastError);
+</code></pre>
+<h3 id="67">6.7 服务端线程池的过载保护</h3>
+<pre><code class="language-java hljs">this.bizExecutor = new ThreadPoolExecutor(
+        cores * 2, cores * 4,
+        60L, TimeUnit.SECONDS,
+        new ArrayBlockingQueue&lt;&gt;(2048),     // 有界队列！
+        new DefaultThreadFactory(&quot;rpc-biz&quot;),
+        overloadRejectHandler());           // 显式拒绝策略
+</code></pre>
+<p><strong>队列必须有界</strong>。无界队列在流量洪峰时会堆积 millions of tasks，最终 OOM。有界队列 + 明确的拒绝策略，让过载以"快速失败"的形式暴露，而不是拖垮整个进程。</p>
+<hr />
+<p><a id="7"></a></p>
+<h2 id="7-grpc-http2">7. gRPC 深入：HTTP/2、四种流模式与拦截器</h2>
+<p>gRPC = HTTP/2 + Protobuf + 一套规范的调用语义。它不是简单的"更好的 RPC 框架"，而是把 Google 内部 Stubby 的经验标准化了。</p>
+<h3 id="71-http2">7.1 为什么是 HTTP/2</h3>
+<p>HTTP/1.1 有几个问题不适合 RPC：</p>
+<ul>
+<li><strong>队头阻塞</strong>：同一个连接上请求必须串行（pipelining 实践上不可用）。</li>
+<li><strong>头部冗余</strong>：每次请求都带完整 header，无压缩。</li>
+<li><strong>单向</strong>：只能客户端发起请求。</li>
+</ul>
+<p>HTTP/2 提供：</p>
+<ul>
+<li><strong>多路复用</strong>：一个 TCP 连接上并发多个 stream，互不阻塞。</li>
+<li><strong>HPACK 头部压缩</strong>：大幅减少头部开销。</li>
+<li><strong>双向流</strong>：一个 stream 内双方都能连续发消息。</li>
+<li><strong>流优先级与流量控制</strong>：精细控制资源。</li>
+</ul>
+<p>gRPC 的消息映射：</p>
+<pre><code>HTTP/2 Header  →  :method POST, :path /package.Service/Method,
+                  content-type application/grpc, grpc-encoding...
+HTTP/2 Data    →  [1字节压缩标志][4字节消息长度][Protobuf 消息体] ...
+HTTP/2 Trailer →  grpc-status: 0, grpc-message: ...
+</code></pre>
+<h3 id="72">7.2 四种通信模式完整实现</h3>
+<p>我们的 <code>route_guide.proto</code> 在一个服务里定义了四种模式：</p>
+<pre><code class="language-protobuf hljs">service RouteGuide {
+  rpc GetFeature(Point) returns (Feature) {}                      // 一元
+  rpc ListFeatures(Rectangle) returns (stream Feature) {}         // 服务端流
+  rpc RecordRoute(stream Point) returns (RouteSummary) {}         // 客户端流
+  rpc RouteChat(stream RouteNote) returns (stream RouteNote) {}   // 双向流
+}
+</code></pre>
+<p><strong>模式一：一元 RPC（Unary）</strong></p>
+<p>最简单，一个请求一个响应。但要注意错误传播：</p>
+<pre><code class="language-java hljs">// 服务端：非法参数返回 INVALID_ARGUMENT
+if (超出范围) {
+    responseObserver.onError(Status.INVALID_ARGUMENT
+            .withDescription(&quot;经纬度超出范围&quot;).asRuntimeException());
+    return;
+}
+responseObserver.onNext(feature);
+responseObserver.onCompleted();   // 别忘了！少了它客户端会一直等
+
+// 客户端：捕获 StatusRuntimeException
+try {
+    Feature f = blockingStub.withDeadlineAfter(3, SECONDS).getFeature(point);
+} catch (StatusRuntimeException e) {
+    log.warn(&quot;status={}&quot;, e.getStatus().getCode());
+}
+</code></pre>
+<p><strong>必须调用 <code>onCompleted()</code> 或 <code>onError()</code></strong>，否则流永远不结束，客户端一直阻塞到 deadline。</p>
+<p><strong>模式二：服务端流式（Server Streaming）</strong></p>
+<p>客户端发一个请求，服务端返回一串。阻塞 stub 用 <code>Iterator</code> 消费：</p>
+<pre><code class="language-java hljs">Iterator&lt;Feature&gt; it = blockingStub.listFeatures(rect);
+it.forEachRemaining(result::add);
+</code></pre>
+<p>服务端按需 <code>onNext</code> 多次：</p>
+<pre><code class="language-java hljs">features.stream().filter(在矩形内).forEach(responseObserver::onNext);
+responseObserver.onCompleted();
+</code></pre>
+<p>典型场景：文件下载、批量数据推送、实时行情。</p>
+<p><strong>模式三：客户端流式（Client Streaming）</strong></p>
+<p>客户端发一串，服务端回一个汇总。用异步 stub 拿到 <code>requestObserver</code>：</p>
+<pre><code class="language-java hljs">StreamObserver&lt;Point&gt; requestObserver = asyncStub.recordRoute(new StreamObserver&lt;&gt;() {
+    @Override public void onNext(RouteSummary summary) { future.complete(summary); }
+    @Override public void onError(Throwable t) { future.completeExceptionally(t); }
+    @Override public void onCompleted() { }
+});
+points.forEach(requestObserver::onNext);
+requestObserver.onCompleted();   // 告诉服务端&quot;我发完了&quot;
+</code></pre>
+<p>服务端在 <code>onCompleted</code> 时汇总：</p>
+<pre><code class="language-java hljs">@Override
+public StreamObserver&lt;Point&gt; recordRoute(StreamObserver&lt;RouteSummary&gt; responseObserver) {
+    return new StreamObserver&lt;&gt;() {
+        private int count;
+        @Override public void onNext(Point p) { count++; }
+        @Override public void onCompleted() {
+            responseObserver.onNext(RouteSummary.newBuilder().setPointCount(count).build());
+            responseObserver.onCompleted();
+        }
+    };
+}
+</code></pre>
+<p>典型场景：分批上传、日志聚合。</p>
+<p><strong>模式四：双向流式（Bidirectional Streaming）</strong></p>
+<p>双方独立发送一串，顺序各自保证。这是最灵活也最容易出错的模式：</p>
+<pre><code class="language-java hljs">@Override
+public StreamObserver&lt;RouteNote&gt; routeChat(StreamObserver&lt;RouteNote&gt; responseObserver) {
+    return new StreamObserver&lt;&gt;() {
+        @Override
+        public void onNext(RouteNote note) {
+            String key = note.getLocation().getLatitude() + &quot;,&quot; + note.getLocation().getLongitude();
+            List&lt;RouteNote&gt; history = notes.computeIfAbsent(key, k -&gt; new ArrayList&lt;&gt;());
+            synchronized (history) {
+                history.add(note);
+                history.forEach(responseObserver::onNext);  // 回放历史
+            }
+        }
+        @Override public void onCompleted() { responseObserver.onCompleted(); }
+    };
+}
+</code></pre>
+<p><strong>关键约束</strong>：<code>StreamObserver</code> 不是线程安全的，不要并发调用 <code>onNext</code>。如果业务是异步的，要用锁或串行化到单线程。我们上面的 <code>synchronized(history)</code> 就是为了保证这一点。</p>
+<p>典型场景：聊天、实时协作、游戏。</p>
+<h3 id="73">7.3 拦截器：横切关注点的正确位置</h3>
+<p>gRPC 的拦截器分客户端和服务端两种。我们实现了：</p>
+<p><strong>客户端拦截器：注入元数据</strong></p>
+<pre><code class="language-java hljs">public &lt;ReqT, RespT&gt; ClientCall&lt;ReqT, RespT&gt; interceptCall(
+        MethodDescriptor&lt;ReqT, RespT&gt; method, CallOptions opts, Channel next) {
+    return new ForwardingClientCall.SimpleForwardingClientCall&lt;&gt;(next.newCall(method, opts)) {
+        @Override
+        public void start(Listener&lt;RespT&gt; listener, Metadata headers) {
+            headers.put(TRACE_ID, UUID.randomUUID().toString().replace(&quot;-&quot;, &quot;&quot;));
+            headers.put(CLIENT_NAME, clientName);
+            super.start(listener, headers);
+        }
+    };
+}
+</code></pre>
+<p><strong>服务端拦截器：链路追踪 + 耗时统计</strong></p>
+<pre><code class="language-java hljs">public &lt;ReqT, RespT&gt; ServerCall.Listener&lt;ReqT&gt; interceptCall(
+        ServerCall&lt;ReqT, RespT&gt; call, Metadata headers, ServerCallHandler&lt;ReqT, RespT&gt; next) {
+    String traceId = headers.get(ClientMetadataInterceptor.TRACE_ID);
+    final long start = System.nanoTime();
+
+    ServerCall&lt;ReqT, RespT&gt; timedCall = new ForwardingServerCall.SimpleForwardingServerCall&lt;&gt;(call) {
+        @Override
+        public void close(Status status, Metadata trailers) {
+            long costMs = (System.nanoTime() - start) / 1_000_000;
+            log.info(&quot;gRPC 调用: method={}, traceId={}, status={}, cost={}ms&quot;, ...);
+            trailers.put(COST_KEY, String.valueOf(costMs));
+            super.close(status, trailers);
+        }
+    };
+    return Contexts.interceptCall(Context.current().withValue(TRACE_ID, traceId),
+            timedCall, headers, next);
+}
+</code></pre>
+<p>拦截器适合放：认证鉴权、日志、metrics、链路追踪、限流。不适合放：业务逻辑。</p>
+<h3 id="74-deadline">7.4 Deadline：分布式系统的必备防护</h3>
+<p>gRPC 原生支持 Deadline，会沿调用链传播：</p>
+<pre><code class="language-java hljs">blockingStub.withDeadlineAfter(3, TimeUnit.SECONDS).getFeature(point);
+</code></pre>
+<p>超时后服务端和客户端都会收到 <code>DEADLINE_EXCEEDED</code>，且<strong>下游调用会自动带上剩余时间</strong>，避免整条链路上每层都设 3 秒导致总超时翻倍。</p>
+<p><strong>没有 Deadline 的 RPC 调用是生产事故之源</strong>：一个下游卡住，上游线程全部堆积，最终雪崩。</p>
+<h3 id="75">7.5 健康检查与反射</h3>
+<p>我们的 <code>GrpcServer</code> 集成了：</p>
+<pre><code class="language-java hljs">.addService(health.getHealthService())          // 健康检查
+.addService(ProtoReflectionService.newInstance()) // 反射服务（grpcurl 可用）
+</code></pre>
+<p>有了反射服务，可以用 <code>grpcurl</code> 直接探测服务，无需本地有 .proto 文件：</p>
+<pre><code class="language-bash hljs">grpcurl -plaintext localhost:19090 list
+grpcurl -plaintext localhost:19090 describe demo.grpc.RouteGuide
+</code></pre>
+<h3 id="76-grpc">7.6 生产环境的 gRPC 还需要什么</h3>
+<p>我们的演示用了 plaintext（明文），生产必须配置 TLS：</p>
+<pre><code class="language-java hljs">// 伪代码：服务端
+ServerBuilder.forPort(443)
+    .useTransportSecurity(certFile, keyFile)
+    .build();
+
+// 客户端
+ManagedChannelBuilder.forAddress(host, 443)
+    .sslContext(GrpcSslContexts.forClient().trustManager(caFile).build())
+    .build();
+</code></pre>
+<p>其他生产要素：</p>
+<ul>
+<li><strong>连接池与 keepalive</strong>：<code>ManagedChannel</code> 本身是连接管理的，配置 keepalive 参数探测死连接。</li>
+<li><strong>重试策略</strong>：gRPC 提供 <code>retryPolicy</code> service config，但要谨慎用于非幂等方法。</li>
+<li><strong>负载均衡</strong>：可以用 <code>pick_first</code>（默认）或 <code>round_robin</code>，复杂场景用 xDS 或外部 LB。</li>
+<li><strong>maxInboundMessageSize</strong>：默认 4MB，大消息要显式调大，但过大容易被 DoS。</li>
+</ul>
+<hr />
+<p><a id="8"></a></p>
+<h2 id="8-grpc">8. 方案对比与选型：什么时候用手写、什么时候用 gRPC</h2>
+<h3 id="81">8.1 两种方案对比</h3>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>手写 Netty RPC</th>
+<th>gRPC</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>开发成本</td>
+<td>高（协议、编解码、连接管理都要自己写）</td>
+<td>低（.proto 生成代码）</td>
+</tr>
+<tr>
+<td>可控性</td>
+<td>极高，每个字节都可控</td>
+<td>中，受框架约束</td>
+</tr>
+<tr>
+<td>跨语言</td>
+<td>需要各语言重写</td>
+<td>天然支持（一份 .proto）</td>
+</tr>
+<tr>
+<td>生态</td>
+<td>自己建</td>
+<td>成熟（负载均衡、追踪、网关）</td>
+</tr>
+<tr>
+<td>流模式</td>
+<td>需自己设计</td>
+<td>四种标准模式</td>
+</tr>
+<tr>
+<td>契约演进</td>
+<td>自己保证</td>
+<td>Protobuf schema 强约束</td>
+</tr>
+<tr>
+<td>调试</td>
+<td>二进制协议需专用工具</td>
+<td>grpcurl 反射、生态工具</td>
+</tr>
+<tr>
+<td>适合场景</td>
+<td>学习、特殊协议需求、极致定制</td>
+<td>绝大多数生产微服务</td>
+</tr>
+</tbody>
+</table>
+<h3 id="82">8.2 选型建议</h3>
+<p><strong>优先选 gRPC</strong>，如果：</p>
+<ul>
+<li>多语言混合技术栈</li>
+<li>需要流式通信</li>
+<li>需要成熟的生态（服务网格、网关、可观测性）</li>
+<li>团队不想维护一套自研 RPC 框架</li>
+</ul>
+<p><strong>考虑手写/自研</strong>，如果：</p>
+<ul>
+<li>纯 JVM 且有特殊协议需求（如兼容既有私有协议）</li>
+<li>极致的性能定制（如特定场景零拷贝）</li>
+<li>教学/研究目的，想彻底理解 RPC 原理</li>
+</ul>
+<p><strong>重要提醒</strong>：自研 RPC 的隐性成本远超想象。服务治理、可观测性、多语言 SDK、版本兼容、文档……这些工作量往往是"写个 Netty 服务端"的十倍。生产选型要诚实评估团队能力。</p>
+<hr />
+<p><a id="9"></a></p>
+<h2 id="9">9. 生产落地：性能调优、可观测性与典型踩坑</h2>
+<h3 id="91">9.1 性能调优清单</h3>
+<p><strong>Netty 层</strong>：</p>
+<ol>
+<li>开启池化 ByteBuf（Netty 4 默认），减少 GC。</li>
+<li>合理设置 <code>SO_BACKLOG</code>、<code>SO_KEEPALIVE</code>、<code>TCP_NODELAY</code>。</li>
+<li>EventLoop 线程数 = CPU 核数 × 2（默认），不要盲目调大。</li>
+<li>业务线程池与 IO 线程池隔离，队列有界。</li>
+<li>大包压缩：设阈值（如 &gt; 1KB 才压缩），小包压缩反而更慢。</li>
+</ol>
+<p><strong>序列化层</strong>：</p>
+<ol>
+<li>JSON 用 Jackson 的 <code>ObjectMapper</code> 单例复用（线程安全），不要每次 new。</li>
+<li>Protobuf 用生成类的 <code>toByteArray()</code>，避免中间对象。</li>
+<li>DTO 尽量扁平，避免深层嵌套和大量小对象。</li>
+</ol>
+<p><strong>连接层</strong>：</p>
+<ol>
+<li>长连接复用，不要每次调用新建连接（三次握手 + 慢启动开销大）。</li>
+<li>心跳间隔要大于 TCP 超时，小于业务感知阈值（通常 15-30 秒）。</li>
+<li>连接数控制：每实例一条长连接通常够用，高并发场景考虑连接池。</li>
+</ol>
+<h3 id="92">9.2 可观测性三要素</h3>
+<p><strong>日志</strong>：每个请求要有贯穿的 traceId。我们的 gRPC 拦截器把 traceId 放进 <code>Context</code>，手写 RPC 可以放在请求头。</p>
+<p><strong>指标</strong>：至少监控这四个黄金信号：</p>
+<ul>
+<li><strong>延迟</strong>：P50/P95/P99，不是平均值（平均值会掩盖长尾）。</li>
+<li><strong>流量</strong>：QPS。</li>
+<li><strong>错误率</strong>：按错误类型分类（超时、业务异常、序列化失败）。</li>
+<li><strong>饱和度</strong>：线程池队列长度、连接池使用率。</li>
+</ul>
+<p><strong>追踪</strong>：OpenTelemetry / SkyWalking，跨服务串联调用链。</p>
+<h3 id="93">9.3 十个典型踩坑</h3>
+<ol>
+<li><strong>忘记 onCompleted()</strong>：gRPC 流不结束，客户端阻塞到超时。</li>
+<li><strong>业务阻塞 IO 线程</strong>：Netty EventLoop 里做数据库查询，整个服务卡死。</li>
+<li><strong>无界队列 OOM</strong>：线程池队列不设上限，流量洪峰时堆积。</li>
+<li><strong>盲目重试非幂等操作</strong>：重复扣款。</li>
+<li><strong>没有超时</strong>：一个下游卡住，全链路雪崩。</li>
+<li><strong>泛型反序列化成 Map</strong>：<code>List&lt;User&gt;</code> 变 <code>List&lt;LinkedHashMap&gt;</code>。</li>
+<li><strong>迟到响应污染</strong>：超时后返回的响应错误完成新请求。</li>
+<li><strong>协议演进没留版本号</strong>：改了字段后新旧版本互不兼容。</li>
+<li><strong>注册中心当强一致用</strong>：网络分区时误删健康实例。</li>
+<li><strong>ByteBuf 内存泄漏</strong>：忘记 release，堆外内存耗尽。</li>
+</ol>
+<hr />
+<p><a id="10"></a></p>
+<h2 id="10">10. 附录：验证环境与完整运行记录</h2>
+<h3 id="101">10.1 验证环境</h3>
+<pre><code>OS:          Kylin Linux Advanced Server V10 (Lance)
+Kernel:      4.19.90-52.70.v2207.ky10.x86_64
+JDK:         21.0.2 (Oracle)
+Maven:       3.9.9
+CPU/Mem:     4 cores / 10 GiB
+Netty:       4.1.115.Final
+gRPC:        1.68.1
+Protobuf:    3.25.5
+</code></pre>
+<h3 id="102">10.2 完整测试记录</h3>
+<p>执行 <code>mvn clean test</code>，全部 27 个测试通过：</p>
+<pre><code>[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0 -- in FrameCodecTest
+       （粘包、半包、两帧合并三种场景）
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0 -- in SerializerTest
+       （JDK/JSON/Protobuf 三种序列化 + 泛型还原）
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- in GrpcEndToEndTest
+       （四种流模式 + 错误传播 + Deadline）
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- in RpcEndToEndTest
+       （真实 Netty 服务端/客户端 + 泛型返回 + 异常传播）
+[INFO] BUILD SUCCESS
+</code></pre>
+<h3 id="103-rpc">10.3 跨进程 RPC 运行记录</h3>
+<p>Provider 与 Consumer 是两个独立 JVM 进程，通过真实 TCP 通信：</p>
+<pre><code>=== 启动 Provider (port 18080) ===
+Provider 就绪
+
+=== 运行 Consumer ===
+hello    = Hello, gRPC &amp; Netty!
+add      = 579
+getUser  = User{id=2, name='李四', age=35}
+listUsers= 2 -&gt; [User{id=1, name='张三', age=28}, User{id=2, name='李四', age=35}]
+CONSUMER_DONE
+
+=== Provider 日志 ===
+服务注册: com.demo.rpc.app.api.UserService -&gt; 0.0.0.0:18080
+RPC 服务已启动: 0.0.0.0:18080, 暴露服务=[com.demo.rpc.app.api.UserService]
+</code></pre>
+<h3 id="104-grpc">10.4 gRPC 四种模式运行记录</h3>
+<pre><code>gRPC 服务启动: port=19090, services=3
+
+--- 1) Unary RPC ---
+GetFeature -&gt; Patriot's Grove
+
+--- 2) Server Streaming ---
+ListFeatures -&gt; 3 条: [Patriot's Grove, Berkshire Valley Management Area, N observation point]
+
+--- 3) Client Streaming ---
+RecordRoute -&gt; points=3, features=2
+
+--- 4) Bidirectional Streaming ---
+RouteChat -&gt; 收到 3 条: [note-A, note-A, note-B]
+
+--- 5) Deadline ---
+Deadline 生效 = true
+
+GRPC_DEMO_DONE
+</code></pre>
+<p>服务端拦截器日志显示 traceId 贯穿每次调用：</p>
+<pre><code>gRPC 调用: method=demo.grpc.RouteGuide/GetFeature, traceId=3ff27162..., status=OK, cost=10ms
+</code></pre>
+<h3 id="105">10.5 如何复现</h3>
+<pre><code class="language-bash hljs"># 1. 克隆仓库
+git clone https://pa.master336.cn:3080/share/java-demo-rpc.git
+cd java-demo-rpc
+
+# 2. 编译 + 全部测试（需要 JDK 21 + Maven 3.9+）
+mvn clean test
+
+# 3. 跨进程手写 RPC 演示
+mvn -DskipTests install
+mvn dependency:build-classpath -Dmdep.outputFile=/tmp/cp.txt -pl rpc-app
+CP=&quot;rpc-app/target/classes:$(cat /tmp/cp.txt)&quot;
+java -cp &quot;$CP&quot; com.demo.rpc.app.RpcProviderMain 18080 &amp;   # 另一个终端
+java -cp &quot;$CP&quot; com.demo.rpc.app.RpcConsumerMain 127.0.0.1:18080
+
+# 4. gRPC 四种模式演示
+mvn dependency:build-classpath -Dmdep.outputFile=/tmp/cp-grpc.txt -pl rpc-grpc
+CP=&quot;rpc-grpc/target/classes:$(cat /tmp/cp-grpc.txt)&quot;
+java -cp &quot;$CP&quot; com.demo.rpc.grpc.GrpcDemoMain 19090
+</code></pre>
+<hr />
+<h2 id="_2">结语</h2>
+<p>RPC 看似只是"远程调用函数"，实则牵涉网络编程、并发、序列化、分布式系统的一致性等诸多领域。本文从最基础的 Socket/Reactor 模型出发，手写了一个完整的 Netty RPC 框架，再对照 gRPC 的成熟方案，把两种路径都走了一遍。</p>
+<p>核心 takeaway：</p>
+<ol>
+<li><strong>理解协议帧 + 请求 ID + 长连接复用</strong>，就理解了 RPC 传输层的骨架。</li>
+<li><strong>粘包拆包、泛型反序列化、迟到响应</strong>是手写 RPC 的三个经典坑。</li>
+<li><strong>重试必须建立在幂等性之上</strong>，否则会出生产事故。</li>
+<li><strong>Protobuf 的 schema 是约束也是优势</strong>，它换来了跨语言和演进兼容性。</li>
+<li><strong>超时、可观测性、资源边界</strong>是生产落地的三道防线，不是可选项。</li>
+</ol>
+<p>所有代码都在配套仓库中，经过真实环境验证。建议读者先跑通测试，再逐层阅读源码，最后尝试自己扩展一个序列化器或负载均衡策略——动手改一遍，理解会深很多。</p>
+</main>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/java.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/protobuf.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

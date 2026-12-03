@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package com.demo.rpc.common.protocol;
+
+option java_package = "com.demo.rpc.common.protocol";
+option java_outer_classname = "RpcEnvelopeProto";
+option java_multiple_files = true;
+
+// 业务对象的 Protobuf 描述（演示用）
+message UserProto {
+  int64 id = 1;
+  string name = 2;
+  int32 age = 3;
+}
+
+message UserListProto {
+  repeated UserProto users = 1;
+}
+
+// RPC 请求信封：Protobuf 序列化模式下的传输载体
+message RpcRequestProto {
+  string request_id = 1;
+  string interface_name = 2;
+  string method_name = 3;
+  repeated string parameter_types = 4;
+  repeated bytes parameters = 5;
+  int64 create_time = 6;
+}
+
+// RPC 响应信封：data 为已序列化的返回结果字节
+message RpcResponseProto {
+  string request_id = 1;
+  int32 code = 2;
+  string message = 3;
+  bytes data = 4;
+  int64 cost_millis = 5;
+}

@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package demo.grpc;
+
+option java_package = "com.demo.rpc.grpc.generated";
+option java_outer_classname = "RouteGuideProto";
+option java_multiple_files = true;
+
+// 一个服务里演示 gRPC 的四种通信模式
+service RouteGuide {
+  // 1. 一元 RPC：客户端发一个，服务端回一个
+  rpc GetFeature(Point) returns (Feature) {}
+
+  // 2. 服务端流式：客户端发一个，服务端返回一串
+  rpc ListFeatures(Rectangle) returns (stream Feature) {}
+
+  // 3. 客户端流式：客户端发一串，服务端回一个汇总
+  rpc RecordRoute(stream Point) returns (RouteSummary) {}
+
+  // 4. 双向流式：双方独立发送一串，顺序各自保证
+  rpc RouteChat(stream RouteNote) returns (stream RouteNote) {}
+}
+
+message Point {
+  int32 latitude = 1;
+  int32 longitude = 2;
+}
+
+message Rectangle {
+  Point lo = 1;
+  Point hi = 2;
+}
+
+message Feature {
+  string name = 1;
+  Point location = 2;
+}
+
+message RouteSummary {
+  int32 point_count = 1;
+  int32 feature_count = 2;
+  int32 distance = 3;
+  int32 elapsed_time = 4;
+}
+
+message RouteNote {
+  string message = 1;
+  Point location = 2;
+}
